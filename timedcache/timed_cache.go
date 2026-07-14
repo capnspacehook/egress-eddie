@@ -19,9 +19,9 @@ type TimedCache[K comparable, V any] struct {
 // countedTimedValue stores the optional count and deadline for eviction
 // of a value of a key stored in a TimedCache.
 type countedTimedValue[V any] struct {
-	count      int
-	generation uint64
-	timer      *time.Timer
+	count    int
+	deadline time.Time
+	timer    *time.Timer
 
 	value V
 }
@@ -68,26 +68,21 @@ func (t *TimedCache[K, V]) add(key K, value V, ttl time.Duration) {
 			ct.count++
 		}
 
-		ct.timer.Stop()
-		ct.generation++
-		gen := ct.generation
-		ct.timer = time.AfterFunc(ttl, func() {
-			t.expire(key, gen)
-		})
+		ct.deadline = time.Now().Add(ttl)
+		ct.timer.Reset(ttl)
 		return
 	}
 
-	var gen uint64
 	t.cache[key] = &countedTimedValue[V]{
-		generation: gen,
+		deadline: time.Now().Add(ttl),
 		timer: time.AfterFunc(ttl, func() {
-			t.expire(key, gen)
+			t.expire(key)
 		}),
 		value: value,
 	}
 }
 
-func (t *TimedCache[K, V]) expire(key K, gen uint64) {
+func (t *TimedCache[K, V]) expire(key K) {
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
 
@@ -95,10 +90,10 @@ func (t *TimedCache[K, V]) expire(key K, gen uint64) {
 	if !ok {
 		return
 	}
-	// if the generation of the key doesn't match the current one,
-	// it means the timer has been restarted and the key shouldn't
-	// be deleted yet
-	if ct.generation != gen {
+	// if the deadline hasn't been reached yet (it was updated
+	// and/or is stale), reset the timer and continue waiting
+	if remaining := time.Until(ct.deadline); remaining > 0 {
+		ct.timer.Reset(remaining)
 		return
 	}
 

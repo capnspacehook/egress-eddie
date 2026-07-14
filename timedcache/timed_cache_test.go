@@ -18,12 +18,9 @@ import (
 func TestTimedCacheDeadlock(t *testing.T) {
 	t.Parallel()
 
-	is := is.New(t)
+	tc := New[int, struct{}](zap.NewNop(), true)
+	t.Cleanup(tc.Stop)
 
-	logger, err := zap.NewDevelopment()
-	is.NoErr(err)
-
-	tc := New[int, struct{}](logger, true)
 	tc.Add(42, time.Second)
 	time.Sleep(time.Second)
 
@@ -36,10 +33,8 @@ func TestTimedCache(t *testing.T) {
 
 	is := is.New(t)
 
-	logger, err := zap.NewDevelopment()
-	is.NoErr(err)
-
-	tc := New[int, struct{}](logger, false)
+	tc := New[int, struct{}](zap.NewNop(), false)
+	t.Cleanup(tc.Stop)
 
 	t.Run("timed deletion", func(t *testing.T) {
 		is := is.New(t)
@@ -76,10 +71,8 @@ func TestTimedCacheWithCount(t *testing.T) {
 
 	is := is.New(t)
 
-	logger, err := zap.NewDevelopment()
-	is.NoErr(err)
-
-	tc := New[int, struct{}](logger, true)
+	tc := New[int, struct{}](zap.NewNop(), true)
+	t.Cleanup(tc.Stop)
 
 	t.Run("timed deletion", func(t *testing.T) {
 		is := is.New(t)
@@ -142,21 +135,12 @@ type stateEntry struct {
 
 func testTimedCacheState(t *rapid.T) {
 	rapid.SyncTest(t, func(t *rapid.T) {
-		logger, err := zap.NewDevelopment()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		tc := New[int, struct{}](logger, true)
+		tc := New[int, struct{}](zap.NewNop(), true)
 		t.Cleanup(tc.Stop)
 
 		state := make(map[int]stateEntry)
 		t.Repeat(map[string]func(*rapid.T){
 			"add entry": func(t *rapid.T) {
-				// advance time and wait for expired entries to be removed
-				time.Sleep(time.Second)
-				synctest.Wait()
-
 				i := rapid.IntRange(0, math.MaxInt).Draw(t, "entry")
 				secs := rapid.IntRange(1, 100).Draw(t, "ttl")
 				ttl := time.Duration(secs) * time.Second
@@ -188,10 +172,6 @@ func testTimedCacheState(t *rapid.T) {
 				t.Logf("count=%d", curCount)
 			},
 			"remove existing entry": func(t *rapid.T) {
-				// advance time and wait for expired entries to be removed
-				time.Sleep(time.Second)
-				synctest.Wait()
-
 				if len(state) == 0 {
 					return
 				}
@@ -229,7 +209,11 @@ func testTimedCacheState(t *rapid.T) {
 					t.Log("removed")
 				}
 			},
-			"check entries": func(t *rapid.T) {
+			"sleep": func(t *rapid.T) {
+				secs := rapid.IntRange(1, 100).Draw(t, "secs")
+				time.Sleep(time.Second * time.Duration(secs))
+			},
+			"": func(t *rapid.T) {
 				// advance time and wait for expired entries to be removed
 				time.Sleep(time.Second)
 				synctest.Wait()
@@ -253,10 +237,6 @@ func testTimedCacheState(t *rapid.T) {
 						}
 					}
 				}
-			},
-			"sleep": func(t *rapid.T) {
-				secs := rapid.IntRange(1, 100).Draw(t, "secs")
-				time.Sleep(time.Second * time.Duration(secs))
 			},
 		})
 	})
