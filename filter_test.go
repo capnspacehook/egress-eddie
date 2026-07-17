@@ -54,7 +54,7 @@ func testDomainAllowed(t *rapid.T) {
 		},
 		logger: zap.NewNop(),
 
-		allowedTargets: timedcache.New[string, struct{}](zap.NewNop(), false),
+		allowedTargets: timedcache.New[string, struct{}](zap.NewNop()),
 	}
 
 	if !domainAllowed(t, f, strings.ToLower(allowedDomain)) {

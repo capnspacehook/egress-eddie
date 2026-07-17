@@ -92,7 +92,7 @@ type filter struct {
 	dohQueries chan dohRequest
 	injector   resolve.DNSInjector
 
-	connections    *timedcache.TimedCache[types.ConnectionID, types.RequestInfo]
+	connections    *pendingRequests
 	allowedIPs     *timedcache.TimedCache[netip.Addr, struct{}]
 	allowedTargets *timedcache.TimedCache[string, struct{}]
 
@@ -299,13 +299,13 @@ func createFilter(ctx context.Context, logger *zap.Logger, opts *FilterOptions, 
 		logger:          filterLogger,
 		sender:          sender,
 		injector:        injector,
-		connections:     timedcache.New[types.ConnectionID, types.RequestInfo](logger, true),
+		connections:     newPendingRequests(filterLogger, resolve.DNSQueryTimeout),
 		isSelfFilter:    isSelfFilter,
 	}
 
 	if opts.TrafficQueue != 0 {
-		f.allowedIPs = timedcache.New[netip.Addr, struct{}](f.logger, false)
-		f.allowedTargets = timedcache.New[string, struct{}](filterLogger, false)
+		f.allowedIPs = timedcache.New[netip.Addr, struct{}](filterLogger)
+		f.allowedTargets = timedcache.New[string, struct{}](filterLogger)
 
 		nf, err := newEnforcer(ctx, filterLogger, opts.TrafficQueue, newGenericCallback(&f))
 		if err != nil {
@@ -470,7 +470,9 @@ func newValidateResponseCallback(f *filter) resolve.ValidateRespCallback {
 			return err
 		}
 
-		return f.validateDNSResponse(ri, respMsg)
+		// as this should only be used to validate DoH responses, the
+		// request and responses need to be matched
+		return f.validateDNSResponse(ri, respMsg, true)
 	}
 }
 
@@ -566,20 +568,9 @@ func (f *filter) startDoHRequestHandlers(ctx context.Context, logger *zap.Logger
 					continue
 				}
 
-				// confirm that the request and response question matches
-				if err := f.compareDNSReqResp(r.ri, respMsg); err != nil {
-					logger.Error("checking response against request", zap.Error(err))
+				if err := f.validateDNSResponse(r.ri, respMsg, true); err != nil {
+					logger.Warn("dropping DNS response", f.dropReasonFields(err, respMsg)...)
 					continue
-				}
-
-				// allow DNS response if there are no answers
-				if len(respMsg.Answer) != 0 {
-					// validate all DNS answer owner names before adding any
-					// IPs or domains any allowed lists
-					if err := f.validateDNSAnswers(respMsg); err != nil {
-						logger.Error("validating DNS response answers", zap.Error(err))
-						continue
-					}
 				}
 
 				f.handleAnswers(respMsg)
@@ -694,9 +685,14 @@ func newDNSRequestCallback(f *filter) hookCreator {
 				return dropVerdict
 			}
 
-			logger.Info("allowing DNS request", dnsFields(reqMsg, f.fullDNSLogging)...)
 			logger.Debug("adding connection")
-			f.connections.AddValue(connID, ri, resolve.DNSQueryTimeout)
+			if !f.connections.Add(connID, ri) {
+				err := errors.New("too many pending requests on this connection")
+				logger.Warn("dropping DNS request", f.dropReasonFields(err, reqMsg)...)
+				return dropVerdict
+			}
+
+			logger.Info("allowing DNS request", dnsFields(reqMsg, f.fullDNSLogging)...)
 
 			return acceptVerdict
 		}
@@ -718,12 +714,6 @@ func newDNSRequestCallback(f *filter) hookCreator {
 }
 
 func (f *filter) validateDNSRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) {
-	if len(dnsMsg.Question) > 1 {
-		// drop DNS requests with more than one question; this is
-		// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
-		return types.RequestInfo{}, fmt.Errorf("%d questions in DNS request, expected 1", len(dnsMsg.Question))
-	}
-
 	ri, err := types.NewRequestInfo(dnsMsg)
 	if err != nil {
 		return types.RequestInfo{}, err
@@ -747,10 +737,12 @@ func (f *filter) validateDNSRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) 
 	return ri, nil
 }
 
-func (f *filter) validateDNSResponse(ri types.RequestInfo, respMsg *dns.Msg) error {
-	// confirm that the request and response ID and question matches
-	if err := f.compareDNSReqResp(ri, respMsg); err != nil {
-		return err
+func (f *filter) validateDNSResponse(ri types.RequestInfo, respMsg *dns.Msg, requireReqRespCompare bool) error {
+	if requireReqRespCompare {
+		// confirm that the request and response ID and question matches
+		if err := f.compareDNSReqResp(ri, respMsg); err != nil {
+			return err
+		}
 	}
 
 	// allow DNS response if there are no answers
@@ -790,9 +782,11 @@ func (f *filter) compareDNSReqResp(req types.RequestInfo, resp *dns.Msg) error {
 
 	if req.Type != qType {
 		return errors.New("request and response question types do not match")
+	} else if req.Opcode != resp.Opcode {
+		return errors.New("request and response question opcodes do not match")
 	} else if req.Class != respQHdr.Class {
 		return errors.New("request and response question classes do not match")
-	} else if !strings.EqualFold(req.Name, respQHdr.Name) {
+	} else if req.Name != strings.ToLower(respQHdr.Name) {
 		return errors.New("request and response question names do not match")
 	}
 
@@ -1096,42 +1090,30 @@ func newDNSResponseCallback(f *FilterManager) hookCreator {
 
 			respMsg, connID, err := decoder.DecodeDNSPacket(*attr.Payload, *attr.HwProtocol == unix.ETH_P_IPV6, true)
 			if err != nil {
-				fields := []zap.Field{zap.Error(err)}
-				if respMsg != nil {
-					fields = append(fields, dnsFields(respMsg, f.fullDNSLogging)...)
-				}
-				logger.Error("parsing DNS packet", fields...)
+				logger.Warn("parsing DNS packet", zap.Error(err))
 				return dropVerdict
 			}
 			logger := logger.With(zap.Stringer("conn.src", connID.Src), zap.Stringer("conn.dst", connID.Dst))
 
-			var connFilter *filter
-			var reqInfo types.RequestInfo
-			for _, filter := range f.filters {
-				if ri, ok := filter.connections.Lookup(connID); ok {
-					connFilter = filter
-					reqInfo = ri
-					break
-				}
-			}
-			if connFilter == nil {
-				logger.Warn("dropping DNS response from unknown connection", dnsFields(respMsg, f.fullDNSLogging)...)
+			connFilter, reqInfo, err := f.findConnFilter(respMsg, connID)
+			if err != nil {
+				logger.Info("dropping DNS response", f.dropReasonFields(err, respMsg)...)
 				return dropVerdict
 			}
-			logger.Debug("removing connection")
-			connFilter.connections.Remove(connID)
-
 			logger = logger.With(zap.String("dns-req.filter.name", connFilter.opts.Name))
 
 			// if we are proxying requests over DoH, we should never
 			// receive plaintext DNS responses
 			if connFilter.dohQueries != nil {
-				logger.Warn("dropping unsolicited DNS response", dnsFields(respMsg, f.fullDNSLogging)...)
+				err := errors.New("unsolicited UDP DNS response")
+				logger.Warn("dropping DNS response", f.dropReasonFields(err, respMsg)...)
 				return dropVerdict
 			}
 
-			// confirm that the request and response ID and question matches
-			if err := connFilter.validateDNSResponse(reqInfo, respMsg); err != nil {
+			// the response question has already been matched against
+			// the request's question in findConnFilter so we don't
+			// need to do it again
+			if err := connFilter.validateDNSResponse(reqInfo, respMsg, false); err != nil {
 				logger.Info("dropping DNS response", connFilter.dropReasonFields(err, respMsg)...)
 				return dropVerdict
 			}
@@ -1160,6 +1142,34 @@ func newDNSResponseCallback(f *FilterManager) hookCreator {
 
 		return newHookFunc(logger, e, createCallback(logger), f.permissiveMode)
 	}
+}
+
+// findConnFilter attempts to find the filter and request info for a
+// given response on a given connection.
+func (f *FilterManager) findConnFilter(respMsg *dns.Msg, connID types.ConnectionID) (connFilter *filter, reqInfo types.RequestInfo, err error) {
+	respInfo, err := types.NewRequestInfo(respMsg)
+	if err != nil {
+		return nil, types.RequestInfo{}, err
+	}
+
+	for _, filter := range f.filters {
+		ri, foundReq, connExists := filter.connections.Take(connID, respInfo)
+		if !connExists {
+			continue
+		}
+		if !foundReq {
+			return nil, types.RequestInfo{}, errors.New("no matching DNS request found")
+		}
+
+		connFilter = filter
+		reqInfo = ri
+		break
+	}
+	if connFilter == nil {
+		return nil, types.RequestInfo{}, errors.New("unknown connection")
+	}
+
+	return connFilter, reqInfo, nil
 }
 
 func newGenericCallback(f *filter) hookCreator {

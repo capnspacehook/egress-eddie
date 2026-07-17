@@ -14,20 +14,10 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/capnspacehook/egress-eddie/resolve"
-	"github.com/capnspacehook/egress-eddie/types"
 )
 
-// storedReq mirrors what the request callback stores in f.connections
-// (a counting cache: repeated requests on the same connID increment count and
-// keep the FIRST stored value).
-type storedReq struct {
-	types.RequestInfo
-	count  int       // counting-cache count (0 == one outstanding)
-	expiry time.Time // now + dnsQueryTimeout, refreshed on each Add
-}
-
 type model struct {
-	pending         map[types.ConnectionID]*storedReq
+	pending         *pendingModel
 	addrChecker     *ssrf.Guardian
 	allowedIPs      map[netip.Addr]time.Time // value == expiry deadline
 	targetDomains   map[string]time.Time     // value == expiry deadline
@@ -36,7 +26,7 @@ type model struct {
 
 func newModel(ac *ssrf.Guardian) *model {
 	return &model{
-		pending:         make(map[types.ConnectionID]*storedReq),
+		pending:         newPendingModel(resolve.DNSQueryTimeout),
 		addrChecker:     ac,
 		allowedIPs:      make(map[netip.Addr]time.Time),
 		targetDomains:   make(map[string]time.Time),
@@ -58,11 +48,7 @@ func (m *model) prune() {
 			delete(m.targetDomains, k)
 		}
 	}
-	for k, r := range m.pending {
-		if !r.expiry.After(now) {
-			delete(m.pending, k)
-		}
-	}
+	m.pending.pruneExpiredConns(now)
 }
 
 func (m *model) assertCaches(t *rapid.T, f *filter) {
@@ -84,54 +70,14 @@ func (m *model) assertCaches(t *rapid.T, f *filter) {
 		}
 	}
 
-	if got := f.connections.Len(); got != len(m.pending) {
-		t.Fatalf("connections size: model=%d real=%d", len(m.pending), got)
+	if got := f.connections.Len(); got != m.pending.len() {
+		t.Fatalf("connections size: model=%d real=%d", m.pending.len(), got)
 	}
-	for connID := range m.pending {
+	for connID := range m.pending.conns {
 		if !f.connections.Exists(connID) {
 			t.Fatalf("connections missing modeled connID %s", connID)
 		}
 	}
-}
-
-// addPending models f.connections.AddValue (counting cache: first value wins,
-// count increments, deadline refreshes).
-func (m *model) addPending(ep endpoint, msg *dns.Msg) {
-	connID := ep.connID()
-	q := msg.Question[0]
-	qHdr := q.Header()
-
-	dl := time.Now().Add(resolve.DNSQueryTimeout)
-	if r, ok := m.pending[connID]; ok {
-		r.count++
-		r.expiry = dl
-		return
-	}
-
-	m.pending[connID] = &storedReq{
-		RequestInfo: types.RequestInfo{
-			ID:    msg.ID,
-			Name:  qHdr.Name,
-			Type:  dns.RRToType(q),
-			Class: qHdr.Class,
-		},
-		count:  0,
-		expiry: dl,
-	}
-}
-
-// removePending models f.connections.Remove (counting cache).
-func (m *model) removePending(connID types.ConnectionID) {
-	r, ok := m.pending[connID]
-	if !ok {
-		return
-	}
-
-	if r.count != 0 {
-		r.count--
-		return
-	}
-	delete(m.pending, connID)
 }
 
 func norm(name string) string {
@@ -266,6 +212,11 @@ func (m *model) answersValid(t *rapid.T, msg *dns.Msg) bool {
 	var accumulated []string // normalized targets allowed by earlier RRs
 
 	for _, a := range msg.Answer {
+		if a.Header().Class != dns.ClassINET {
+			t.Log("non-INET answer RR class")
+			return false
+		}
+
 		owner := norm(a.Header().Name)
 
 		// owner allowed if it's a target accumulated from an earlier RR,

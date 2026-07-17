@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -152,10 +151,9 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (
 	if err != nil {
 		return nil, err
 	}
-	// clear the ID and lowercase the name so semantically equivalent
-	// requests are grouped together
+	// clear the ID so semantically equivalent requests are grouped
+	// together
 	ri.ID = 0
-	ri.Name = strings.ToLower(ri.Name)
 
 	respMsg, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {
 		return s.sender.SendRequest(ctx, dnsReq)

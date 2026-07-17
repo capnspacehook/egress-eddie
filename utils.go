@@ -119,6 +119,14 @@ func ednsCodeToString(code uint16) string {
 	return "code" + strconv.Itoa(int(code))
 }
 
+func (f *FilterManager) dropReasonFields(reason error, dnsMsg *dns.Msg) []zap.Field {
+	return dropReasonFields(reason, dnsMsg, f.fullDNSLogging)
+}
+
 func (f *filter) dropReasonFields(reason error, dnsMsg *dns.Msg) []zap.Field {
-	return append([]zap.Field{zap.String("reason", reason.Error())}, dnsFields(dnsMsg, f.fullDNSLogging)...)
+	return dropReasonFields(reason, dnsMsg, f.fullDNSLogging)
+}
+
+func dropReasonFields(reason error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
+	return append([]zap.Field{zap.String("reason", reason.Error())}, dnsFields(dnsMsg, fullDNSLogging)...)
 }

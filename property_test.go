@@ -106,9 +106,9 @@ func FuzzFilterProperties(f *testing.F) {
 }
 
 func testFilterState(t *rapid.T) {
-	rapid.SyncTest(t, func(t *rapid.T) {
-		logger := createLogger(t)
+	logger := createLogger(t)
 
+	rapid.SyncTest(t, func(t *rapid.T) {
 		// Fresh config + enforcers + filter per run so shrinking replays
 		// cleanly (no global state carried across runs).
 		config, err := parseConfigBytes([]byte(propConfig))
@@ -182,7 +182,7 @@ func testFilterState(t *rapid.T) {
 		t.Repeat(map[string]func(*rapid.T){
 			"dns request": func(t *rapid.T) {
 				ipv6 := rapid.Bool().Draw(t, "ipv6")
-				ep := drawEndpoint(t, ipv6)
+				ep := drawMsgEndpoint(t, m, ipv6)
 				connState := drawConnState(t)
 				msg, malformed := genRequestMsg(t)
 
@@ -198,14 +198,18 @@ func testFilterState(t *rapid.T) {
 				reaches := !malformed && (connState == stateNew || connIsEstablished(connState)) && m.requestNameAllowed(t, parsed)
 
 				if !doh {
-					accept := reaches
+					// production accepts iff the request passes the gate and
+					// there is room under the per-connection cap.
+					var accept bool
+					if reaches {
+						ri, err := types.NewRequestInfo(parsed)
+						if err != nil {
+							t.Fatalf("building request info: %v", err)
+						}
+						accept = m.pending.add(ep.connID(), ri)
+					}
 					v, gotV := d.deliver(qDNSReq, connState, ipv6, packet)
 					assertVerdict(t, gotV, v, accept)
-
-					// model the connection store on accept (counting cache).
-					if accept {
-						m.addPending(ep, parsed)
-					}
 					settleAndCheck()
 					return
 				}
@@ -216,19 +220,21 @@ func testFilterState(t *rapid.T) {
 				// correlated response whose valid answers are added to the
 				// allow lists and which is injected back to the client.
 				var resp *dns.Msg
+				var respMismatched bool
 				var respMalformed bool
 				sender.called = false
 				sender.resp = nil
 
 				if reaches {
 					q := parsed.Question[0]
-					req := types.RequestInfo{
-						ID:    parsed.ID,
-						Name:  q.Header().Name,
-						Type:  dns.RRToType(q),
-						Class: q.Header().Class,
+					ri := types.RequestInfo{
+						ID:     parsed.ID,
+						Name:   q.Header().Name,
+						Type:   dns.RRToType(q),
+						Opcode: parsed.Opcode,
+						Class:  q.Header().Class,
 					}
-					resp, respMalformed = genResponseMsg(t, &storedReq{RequestInfo: req})
+					resp, respMismatched, respMalformed = genResponseMsg(t, ri)
 					sender.resp = resp
 				}
 
@@ -247,7 +253,7 @@ func testFilterState(t *rapid.T) {
 				// proxyDoH accepts (and injects) iff the correlated
 				// response passes the same validation the plaintext
 				// response path uses, minus the ID check.
-				proxied := reaches && !respMalformed && m.responseConditionalAccept(t, resp)
+				proxied := reaches && !respMismatched && !respMalformed && m.responseConditionalAccept(t, resp)
 				if proxied {
 					m.answerSideEffects(resp)
 				}
@@ -259,38 +265,38 @@ func testFilterState(t *rapid.T) {
 				if injector.count != wantInjects {
 					t.Fatalf("injector count: want %d got %d", wantInjects, injector.count)
 				}
+
 				settleAndCheck()
 			},
 			"dns response": func(t *rapid.T) {
 				// In DoH mode the filter never records a connection (requests
-				// are proxied, not accepted), so m.pending is always empty,
-				// found is always false, and every plaintext response is
-				// dropped as unsolicited. The assertion below locks that in.
+				// are proxied, not accepted), so the model has no pending
+				// requests, found is always false, and every plaintext response
+				// is dropped as unsolicited. The verdict assertion below locks
+				// that in; assertCaches proves the real cache stays empty.
 				ipv6 := rapid.Bool().Draw(t, "ipv6")
-				ep := drawResponseEndpoint(t, m, ipv6)
+				ep := drawMsgEndpoint(t, m, ipv6)
 				connState := drawConnState(t)
 				connID := ep.connID()
 
-				// Build a response; if there's an outstanding request for this
-				// connID, correlate to it (the generator may still inject a
+				// Build a response; if there's a live outstanding request for
+				// this connID, correlate to it (the generator may still inject a
 				// mismatch), else craft a stray reply.
-				req, havePending := m.pending[connID]
+				now := time.Now()
+				live := m.pending.liveReqs(connID, now)
 
 				var msg *dns.Msg
 				var malformed bool
-				if havePending {
-					msg, malformed = genResponseMsg(t, req)
+				if len(live) > 0 {
+					ri := rapid.SampledFrom(live).Draw(t, "reqInfo")
+					msg, _, malformed = genResponseMsg(t, ri)
 				} else {
-					msg, _ = genResponseMsg(t, &storedReq{
-						RequestInfo: types.RequestInfo{
-							ID:    uint16(rapid.IntRange(0, 0xffff).Draw(t, "randomID")),
-							Name:  dnsutil.Fqdn(genBaseName(t)),
-							Type:  dns.TypeA,
-							Class: dns.ClassINET,
-						},
+					msg, _, malformed = genResponseMsg(t, types.RequestInfo{
+						ID:    uint16(rapid.IntRange(0, 0xffff).Draw(t, "randomID")),
+						Name:  dnsutil.Fqdn(genBaseName(t)),
+						Type:  dns.TypeA,
+						Class: dns.ClassINET,
 					})
-					// we don't need to set malformed as if this isn't
-					// for a pending request this should always be dropped
 				}
 
 				packet, parsed, ok := buildDNSPacket(t, msg, ipv6, true, ep)
@@ -298,22 +304,36 @@ func testFilterState(t *rapid.T) {
 					return
 				}
 
-				established := connIsEstablished(connState)
-				found := havePending && established
-				accept := found && !malformed && m.responseConditionalAccept(t, parsed)
-				if doh && accept {
-					t.Fatal("plaintext DNS response accepted in DoH mode")
+				// malformed responses carry more than one question, so
+				// NewRequestInfo (and the real Take) rejects them before any
+				// pending request is consumed.
+				var respInfo types.RequestInfo
+				if !malformed {
+					respInfo, err = types.NewRequestInfo(parsed)
+					if err != nil {
+						t.Fatalf("building request info: %v", err)
+					}
 				}
+
+				// Non-established responses are dropped before Take runs; when
+				// Take does run it consumes the matched request before answer
+				// validation, so consumption is independent of the verdict.
+				var found bool
+				if connIsEstablished(connState) && !malformed {
+					found, _ = m.pending.take(connID, respInfo)
+				}
+				accept := found && m.responseConditionalAccept(t, parsed)
 
 				v, gotV := d.deliver(qInbound, connState, ipv6, packet)
 				assertVerdict(t, gotV, v, accept)
-
-				if found {
-					m.removePending(connID)
+				if doh && v == int(acceptVerdict) {
+					t.Fatal("plaintext DNS response accepted in DoH mode")
 				}
+
 				if accept {
 					m.answerSideEffects(parsed)
 				}
+
 				settleAndCheck()
 			},
 			"traffic": func(t *rapid.T) {
@@ -394,57 +414,60 @@ func genRequestMsg(t *rapid.T) (*dns.Msg, bool) {
 // independently to exercise compareDNSReqResp. The answer section is built as a
 // chain: each RR's target becomes the next RR's owner, mirroring real CNAME/SRV
 // chains so the in-order allowedTargets accumulation is tested.
-func genResponseMsg(t *rapid.T, req *storedReq) (_ *dns.Msg, malformed bool) {
+func genResponseMsg(t *rapid.T, ri types.RequestInfo) (_ *dns.Msg, mismatched, malformed bool) {
 	msg := new(dns.Msg)
 	msg.Response = true
 
-	msg.ID = req.ID
+	msg.ID = ri.ID
 	if rapid.IntRange(0, 4).Draw(t, "mismatchID") == 0 {
 		msg.ID = rapid.Uint16().Draw(t, "wrongID")
-		malformed = msg.ID != req.ID
+		mismatched = msg.ID != ri.ID
 		t.Log("possibly mismatched IDs")
 	}
 
-	qType := req.Type
+	qType := ri.Type
 	if rapid.IntRange(0, 6).Draw(t, "mismatchQType") == 0 {
 		qType = genQType(t)
-		if qType == dns.TypeTXT || qType != req.Type {
+		if qType == dns.TypeTXT || qType != ri.Type {
 			t.Log("mismatched QTypes")
-			malformed = true
+			mismatched = true
 		}
 	}
 
 	q := dns.TypeToRR[qType]()
 	qHdr := q.Header()
-	qHdr.Class = req.Class
+	qHdr.Class = ri.Class
 
 	if rapid.IntRange(0, 4).Draw(t, "mismatchQName") == 0 {
 		baseName, badBaseName := genBaseNameClassified(t)
 		name, badName := genNameClassified(t, baseName, qType)
 		qHdr.Name = dnsutil.Fqdn(name)
-		if badBaseName || badName || !strings.EqualFold(qHdr.Name, req.Name) {
+		if badBaseName || badName || !strings.EqualFold(qHdr.Name, ri.Name) {
 			t.Log("mismatched QNames")
-			malformed = true
+			mismatched = true
 		}
 	} else {
-		qHdr.Name = genCase(t, req.Name)
+		qHdr.Name = genCase(t, ri.Name)
 	}
 	if rapid.IntRange(0, 6).Draw(t, "mismatchQClass") == 0 {
 		qHdr.Class = genClass(t)
-		if qHdr.Class != req.Class {
+		if qHdr.Class != ri.Class {
 			t.Log("mismatched QClasses")
-			malformed = true
+			mismatched = true
 		}
 	}
 	msg.Question = []dns.RR{q}
 
+	if rapid.IntRange(0, 4).Draw(t, "extraQuestion") == 0 {
+		t.Log("extra question")
+		msg.Question = append(msg.Question, genQuestion(t))
+		malformed = true
+	}
+
 	n := rapid.IntRange(0, 3).Draw(t, "nAnswers")
-	owner := req.Name // first owner is the (correlated) question name
+	owner := ri.Name // first owner is the (correlated) question name
 	for range n {
-		rr, badRR := genAnswerRRClassified(t, genCase(t, owner))
-		if badRR {
-			malformed = true
-		}
+		rr, _ := genAnswerRRClassified(t, genCase(t, owner))
 		msg.Answer = append(msg.Answer, rr)
 		// chain: the next owner is this RR's target, if it has one.
 		if tgt, tb, _ := rrTarget(rr); tb && tgt != "" && tgt != "." {
@@ -462,7 +485,7 @@ func genResponseMsg(t *rapid.T, req *storedReq) (_ *dns.Msg, malformed bool) {
 		msg.Extra = genNoiseRRs(t, "extra")
 	}
 
-	return msg, malformed
+	return msg, mismatched, malformed
 }
 
 // genNoiseRRs draws records for the Authority (Ns) and Additional (Extra)
@@ -803,14 +826,9 @@ func (e endpoint) connID() types.ConnectionID {
 	}
 }
 
-// drawResponseEndpoint biases toward an outstanding pending connection (so
-// correlated replies, and the answer-chain / side-effect paths behind them,
-// stay well exercised across the larger endpoint space), but still draws a
-// fresh endpoint often enough to test that a reply on the wrong
-// client/server/port does not correlate.
-func drawResponseEndpoint(t *rapid.T, m *model, ipv6 bool) endpoint {
+func drawMsgEndpoint(t *rapid.T, m *model, ipv6 bool) endpoint {
 	var pending []endpoint
-	for connID := range m.pending {
+	for connID := range m.pending.conns {
 		if connID.Src.Addr().Is6() == ipv6 {
 			pending = append(pending, endpoint{
 				client: connID.Src.Addr(),
