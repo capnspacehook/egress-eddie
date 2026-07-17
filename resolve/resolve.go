@@ -16,7 +16,6 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsconf"
 	"codeberg.org/miekg/dns/dnshttp"
-	"codeberg.org/miekg/dns/dnsutil"
 	"github.com/capnspacehook/singleflight-generic"
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/gopacket/gopacket"
@@ -49,84 +48,6 @@ type ValidateRespCallback func(req, resp *dns.Msg) error
 type lookupResult struct {
 	resp *dns.Msg
 	err  error
-}
-
-// Domain resolve a domain to IP address(es). On success a slice of IP
-// addresses and a slice of errors are returned. Note that the slice of errors
-// may not be empty even when IP addresses are returned; one or more queries
-// may have succeeded while others failed.
-func Domain(ctx context.Context, domain string, sender DNSSender, validateResp ValidateRespCallback) ([]netip.Addr, []error) {
-	timeoutCtx, cancel := context.WithTimeout(ctx, DNSQueryTimeout)
-	defer cancel()
-
-	reqA := dns.NewMsg(domain, dns.TypeA)
-	reqAAAA := dns.NewMsg(domain, dns.TypeAAAA)
-
-	results := make(chan lookupResult, 2)
-	doLookup := func(req *dns.Msg, rrStr string) {
-		resp, err := sender.SendRequest(timeoutCtx, req)
-		if err != nil {
-			err = fmt.Errorf("lookup %s %s: %w", domain, rrStr, err)
-		}
-		if !sender.ResponsesValidated() && resp != nil {
-			err = validateResp(req, resp)
-			if err != nil {
-				err = fmt.Errorf("validate response of %s %s: %w", domain, rrStr, err)
-				resp = nil
-			}
-		}
-
-		results <- lookupResult{resp, err}
-	}
-	// TODO: allow users to specify which types to resolve?
-	go doLookup(reqA, "A")
-	go doLookup(reqAAAA, "AAAA")
-
-	addrs := make([]netip.Addr, 0, 2)
-	lookupErrs := make([]error, 0, 2)
-	for range 2 {
-		select {
-		case result := <-results:
-			if result.err != nil {
-				lookupErrs = append(lookupErrs, result.err)
-				break
-			}
-
-			if result.resp != nil {
-				if result.resp.Rcode != dns.RcodeSuccess {
-					switch result.resp.Rcode {
-					case dns.RcodeNameError:
-						return nil, []error{errors.New("domain name does not exist")}
-					case dns.RcodeServerFailure:
-						lookupErrs = append(lookupErrs, errors.New("server failure"))
-					case dns.RcodeRefused:
-						lookupErrs = append(lookupErrs, errors.New("refused"))
-					case dns.RcodeFormatError:
-						lookupErrs = append(lookupErrs, errors.New("format error"))
-					case dns.RcodeNotImplemented:
-						lookupErrs = append(lookupErrs, errors.New("not implemented"))
-					default:
-						lookupErrs = append(lookupErrs, fmt.Errorf("received response code %s", dnsutil.RcodeToString(result.resp.Rcode)))
-					}
-
-					continue
-				}
-
-				for _, rr := range result.resp.Answer {
-					switch a := rr.(type) {
-					case *dns.A:
-						addrs = append(addrs, a.Addr)
-					case *dns.AAAA:
-						addrs = append(addrs, a.Addr)
-					}
-				}
-			}
-		case <-timeoutCtx.Done():
-			return addrs, []error{timeoutCtx.Err()}
-		}
-	}
-
-	return addrs, lookupErrs
 }
 
 type singleFlightSender struct {

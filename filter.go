@@ -72,7 +72,6 @@ type FilterManager struct {
 type filter struct {
 	dnsReqSignaler  *signaler
 	genericSignaler *signaler
-	cachingSignaler *signaler
 
 	started bool
 	wg      sync.WaitGroup
@@ -175,10 +174,6 @@ func CreateFilters(ctx context.Context, logger *zap.Logger, config *Config, perm
 		newEnforcer = openNfQueue
 	}
 
-	anyCachedDomains := slices.ContainsFunc(config.Filters, func(opt FilterOptions) bool {
-		return len(opt.CachedDomains) > 0
-	})
-
 	dnsSender := config.sender
 	f.injector = config.injector
 	if config.ResolveWithDoH {
@@ -202,12 +197,6 @@ func CreateFilters(ctx context.Context, logger *zap.Logger, config *Config, perm
 				return nil, err
 			}
 		}
-	} else if dnsSender == nil && anyCachedDomains {
-		var err error
-		dnsSender, err = resolve.NewUDPSender(config.ResolverIP)
-		if err != nil {
-			return nil, fmt.Errorf("creating UDP sender: %w", err)
-		}
 	}
 
 	nf, err := newEnforcer(ctx, logger, config.DNSResponseQueue, newDNSResponseCallback(&f))
@@ -216,24 +205,8 @@ func CreateFilters(ctx context.Context, logger *zap.Logger, config *Config, perm
 	}
 	f.dnsRespNF = nf
 
-	// setup the self-filter first if it exists so it can be used to
-	// validate DoH responses to cached domain lookups by other filters
-	var startIdx int
-	var validateResp resolve.ValidateRespCallback
-	haveSelfFilter := config.Filters[0].Name == selfFilterName
-	if haveSelfFilter {
-		filter, err := createFilter(ctx, logger, &config.Filters[0], true, f.permissiveMode, f.fullDNSLogging, newEnforcer, dnsSender, nil, f.injector)
-		if err != nil {
-			return nil, err
-		}
-		f.filters[0] = filter
-
-		validateResp = newValidateResponseCallback(filter)
-		startIdx = 1
-	}
-
-	for i := startIdx; i < len(config.Filters); i++ {
-		filter, err := createFilter(ctx, logger, &config.Filters[i], false, f.permissiveMode, f.fullDNSLogging, newEnforcer, dnsSender, validateResp, f.injector)
+	for i, opts := range config.Filters {
+		filter, err := createFilter(ctx, logger, &opts, false, f.permissiveMode, f.fullDNSLogging, newEnforcer, dnsSender, f.injector)
 		if err != nil {
 			// TODO: stop other filters here
 			return nil, err
@@ -283,7 +256,7 @@ func (f *FilterManager) Stop() {
 	}
 }
 
-func createFilter(ctx context.Context, logger *zap.Logger, opts *FilterOptions, isSelfFilter, permissiveMode, fullDNSLogging bool, newEnforcer enforcerCreator, sender resolve.DNSSender, validateResp resolve.ValidateRespCallback, injector resolve.DNSInjector) (*filter, error) {
+func createFilter(ctx context.Context, logger *zap.Logger, opts *FilterOptions, isSelfFilter, permissiveMode, fullDNSLogging bool, newEnforcer enforcerCreator, sender resolve.DNSSender, injector resolve.DNSInjector) (*filter, error) {
 	filterLogger := logger
 	if opts.Name != "" {
 		filterLogger = filterLogger.With(zap.String("filter.name", opts.Name))
@@ -292,7 +265,6 @@ func createFilter(ctx context.Context, logger *zap.Logger, opts *FilterOptions, 
 	f := filter{
 		dnsReqSignaler:  newSignaler(),
 		genericSignaler: newSignaler(),
-		cachingSignaler: newSignaler(),
 		opts:            opts,
 		permissiveMode:  permissiveMode,
 		fullDNSLogging:  fullDNSLogging,
@@ -312,12 +284,6 @@ func createFilter(ctx context.Context, logger *zap.Logger, opts *FilterOptions, 
 			return nil, fmt.Errorf("starting traffic nfqueues: %w", err)
 		}
 		f.genericNF = nf
-
-		if len(f.opts.CachedDomains) > 0 {
-			f.wg.Go(func() {
-				f.cacheDomains(ctx, filterLogger, validateResp)
-			})
-		}
 
 		var allowedIPv4Prefixes []netip.Prefix
 		var allowedIPv6Prefixes []netip.Prefix
@@ -416,9 +382,6 @@ func (f *filter) start() {
 	if f.opts.TrafficQueue != 0 {
 		f.genericSignaler.ready()
 	}
-	if len(f.opts.CachedDomains) > 0 {
-		f.cachingSignaler.ready()
-	}
 
 	f.started = true
 }
@@ -433,9 +396,7 @@ func (f *filter) close() {
 		if f.opts.TrafficQueue != 0 {
 			f.genericSignaler.abort()
 		}
-		if len(f.opts.CachedDomains) > 0 {
-			f.cachingSignaler.abort()
-		}
+
 	}
 
 	if f.dohQueries != nil {
@@ -456,101 +417,6 @@ func (f *filter) close() {
 	}
 	if f.allowedTargets != nil {
 		f.allowedTargets.Stop()
-	}
-}
-
-// validateDNSResponse validates a DNS response against a DNS request.
-// This is really only useful for cacheDomains of various filters
-// to use the self-filter to check DoH responses.
-// TODO: possible to scope matchers per filter?
-func newValidateResponseCallback(f *filter) resolve.ValidateRespCallback {
-	return func(reqMsg, respMsg *dns.Msg) error {
-		ri, err := types.NewRequestInfo(reqMsg)
-		if err != nil {
-			return err
-		}
-
-		// as this should only be used to validate DoH responses, the
-		// request and responses need to be matched
-		return f.validateDNSResponse(ri, respMsg, true)
-	}
-}
-
-func (f *filter) cacheDomains(ctx context.Context, logger *zap.Logger, validateResp resolve.ValidateRespCallback) {
-	// wait until the filter manager is setup to prevent race conditions
-	select {
-	case <-f.cachingSignaler.isReady():
-	case <-f.cachingSignaler.shouldAbort():
-		// the filter manager has been stopped before it was started,
-		// return so the parent filter can finish cleaning up
-		return
-	}
-
-	if validateResp == nil {
-		panic("validateResp is nil")
-	}
-
-	// TODO: rename to pre-lookup? pre-resolve?
-	logger = logger.With(zap.String(componentKey, "cache"))
-	logger.Debug("starting cache loop", zap.String("transport", f.sender.TransportType()))
-
-	// don't use the filter's waitgroup as we will wait for all goroutines
-	// to complete each loop iteration
-	var wg sync.WaitGroup
-	// add to the user supplied duration to ensure there isn't a
-	// window where domains are not allowed
-	ttl := f.opts.ReCacheEvery + resolve.DNSQueryTimeout
-	timer := time.NewTimer(f.opts.ReCacheEvery)
-	defer timer.Stop()
-
-	for {
-		// resolve domains concurrently to avoid IPs in the timed cache
-		// getting removed before the queries return
-		// TODO: expose config option to limit amount of inflight requests?
-		for i := range f.opts.CachedDomains {
-			wg.Go(func() {
-				logger.Info("caching lookup of domain", zap.String("domain", f.opts.CachedDomains[i]))
-				addrs, errs := resolve.Domain(ctx, f.opts.CachedDomains[i], f.sender, validateResp)
-				if len(errs) > 0 {
-					logger.Warn("resolving domain", zap.String("domain", f.opts.CachedDomains[i]), zap.Errors("errors", errs))
-				} else if len(addrs) == 0 {
-					logger.Warn("no IPs found for domain", zap.String("domain", f.opts.CachedDomains[i]))
-					return
-				}
-
-				// check all IPs before allowing any
-				for _, addr := range addrs {
-					if err := f.addrChecker.SafeAddr(addr); err != nil {
-						logger.Warn("IP address in cached lookup is invalid", zap.Stringer("ip", addr), zap.Error(err))
-						return
-					}
-				}
-
-				for i := range addrs {
-					logger.Info("allowing IP from cached lookup", zap.Stringer("ip", addrs[i]))
-					f.allowedIPs.Add(addrs[i], ttl)
-
-					// If the IP address is an IPv4-mapped IPv6 address,
-					// add the unwrapped IPv4 address too. That is what
-					// will most likely be used.
-					if addrs[i].Is4In6() {
-						addrs[i] = addrs[i].Unmap()
-						logger.Info("allowing IP from cached lookup", zap.Stringer("ip", addrs[i]))
-						f.allowedIPs.Add(addrs[i], ttl)
-					}
-				}
-			})
-		}
-
-		wg.Wait()
-
-		timer.Reset(f.opts.ReCacheEvery)
-		select {
-		case <-ctx.Done():
-			logger.Debug("exiting cache loop")
-			return
-		case <-timer.C:
-		}
 	}
 }
 

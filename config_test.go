@@ -72,7 +72,8 @@ dnsResponseQueue = 1
 
 [[filters]]
 name = "foo"
-dnsQueue = 1000`,
+dnsQueue = 1000
+allowedDomains = ["foo"]`,
 		expectedConfig: nil,
 		expectedErr:    `filter "foo": "trafficQueue" must be set`,
 	},
@@ -100,23 +101,6 @@ dnsQueue = 1000
 trafficQueue = 1000`,
 		expectedConfig: nil,
 		expectedErr:    `filter "foo": "dnsQueue" and "trafficQueue" must be different`,
-	},
-	{
-		testName: "dnsResponseQueue and selfDNSQueue same",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 1
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-allowAnswersFor = "5s"
-allowedDomains = ["foo"]
-cachedDomains = ["bar"]
-reCacheEvery = "1s"`,
-		expectedConfig: nil,
-		expectedErr:    `"dnsResponseQueue" and "selfDNSQueue" must be different`,
 	},
 	{
 		testName: "allowedDomains empty",
@@ -173,94 +157,9 @@ allowedDomains = ["foo"]`,
 		expectedErr:    `filter "foo": "allowAnswersFor" must not be negative`,
 	},
 	{
-		testName: "cachedDomains not empty and allowAllDomains is set",
-		configStr: `
-dnsResponseQueue = 1
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-allowAnswersFor = "5s"
-allowAllDomains = true
-cachedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "cachedDomains" must be empty when "allowAllDomains" is true`,
-	},
-	{
-		testName: "cachedDomains not empty and reCacheEvery is not set",
-		configStr: `
-dnsResponseQueue = 1
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-cachedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "reCacheEvery" must be set when "cachedDomains" is not empty`,
-	},
-	{
-		testName: "cachedDomains empty and reCacheEvery is set",
-		configStr: `
-dnsResponseQueue = 1
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-reCacheEvery = "1s"
-allowAnswersFor = "5s"
-allowedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "reCacheEvery" must not be set when "cachedDomains" is empty`,
-	},
-	{
-		testName: "negative reCacheEvery",
-		configStr: `
-dnsResponseQueue = 1
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-reCacheEvery = "-1m"
-cachedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "reCacheEvery" must not be negative`,
-	},
-	{
-		testName: "dnsQueue set and cachedDomains not empty",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-reCacheEvery = "1s"
-cachedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "dnsQueue" must not be set when "allowedDomains" is empty and "cachedDomains" is not empty`,
-	},
-	{
-		testName: "selfDNSQueue set",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-allowAnswersFor = "10s"
-allowedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `"selfDNSQueue" must only be set when at least one filter has a non-empty "cachedDomains"`,
-	},
-	{
 		testName: "invalid allowed domain name",
 		configStr: `
 dnsResponseQueue = 1
-selfDNSQueue = 100
 
 [[filters]]
 name = "foo"
@@ -272,27 +171,9 @@ allowedDomains = [""]`,
 		expectedErr:    `filter "foo": allowed domain name "" is invalid: domain name is empty`,
 	},
 	{
-		testName: "shared allowed and cached domain name",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-allowAnswersFor = "10s"
-allowedDomains = ["foo"]
-reCacheEvery = "10s"
-cachedDomains = ["foo"]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": allowed domain name "foo" is specified as a domain name to be cached as well`,
-	},
-	{
 		testName: "duplicate allowed domain name",
 		configStr: `
 dnsResponseQueue = 1
-selfDNSQueue = 100
 
 [[filters]]
 name = "foo"
@@ -307,41 +188,9 @@ allowedDomains = [
 		expectedErr:    `filter "foo": allowed domain name "twice" is specified more than once`,
 	},
 	{
-		testName: "invalid cached domain name",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-reCacheEvery = "10s"
-cachedDomains = [""]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": domain name to be cached "" is invalid: domain name is empty`,
-	},
-	{
-		testName: "duplicate cached domain name",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-reCacheEvery = "10s"
-cachedDomains = [
-	"twice",
-	"twice",
-]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": domain name to be cached "twice" is specified more than once`,
-	},
-	{
 		testName: "duplicate filter names",
 		configStr: `
 dnsResponseQueue = 1
-selfDNSQueue = 100
 
 [[filters]]
 name = "foo"
@@ -363,7 +212,6 @@ allowedDomains = ["bar"]`,
 		testName: "duplicate dnsQueues",
 		configStr: `
 dnsResponseQueue = 1
-selfDNSQueue = 100
 
 [[filters]]
 name = "foo"
@@ -385,7 +233,6 @@ allowedDomains = ["bar"]`,
 		testName: "duplicate trafficQueues",
 		configStr: `
 dnsResponseQueue = 1
-selfDNSQueue = 100
 
 [[filters]]
 name = "foo"
@@ -404,40 +251,6 @@ allowedDomains = ["bar"]`,
 		expectedErr:    `filter "bar": "trafficQueue" 1001 is already used by filter "foo"`,
 	},
 	{
-		testName: "selfDNSQueue and dnsQueue same",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 100
-trafficQueue = 1001
-allowAnswersFor = "10s"
-allowedDomains = ["foo"]
-cachedDomains = ["bar"]
-reCacheEvery = "1s"`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "selfDNSQueue" and "dnsQueue" must be different`,
-	},
-	{
-		testName: "selfDNSQueue and trafficQueue same",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 100
-allowAnswersFor = "10s"
-allowedDomains = ["foo"]
-cachedDomains = ["bar"]
-reCacheEvery = "1s"`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": "selfDNSQueue" and "trafficQueue" must be different`,
-	},
-	{
 		testName: "allowedDomain with uppercase characters",
 		configStr: `
 dnsResponseQueue = 1
@@ -453,22 +266,6 @@ allowedDomains = [
 ]`,
 		expectedConfig: nil,
 		expectedErr:    `filter "foo": compiling allowed domain name pattern "*.domain.[A-Z]om": pattern contains uppercase character A, only lowercase characters are allowed in patterns to allow for case-insensitive matching`,
-	},
-	{
-		testName: "cachedDomain with pattern",
-		configStr: `
-dnsResponseQueue = 1
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-reCacheEvery = "1s"
-cachedDomains = [
-	"domain.com",
-	"*.domain.[A-Z]om",
-]`,
-		expectedConfig: nil,
-		expectedErr:    `filter "foo": domain name to be cached "*.domain.[A-Z]om" is a glob pattern, domain names to be cached must be exact domain names only`,
 	},
 	{
 		testName: "valid allowAllDomains is set",
@@ -576,152 +373,9 @@ allowAllDomains = true`,
 		expectedErr: "",
 	},
 	{
-		testName: "valid cachedDomains",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-trafficQueue = 1001
-reCacheEvery = "1s"
-cachedDomains = [
-	"oof",
-	"rab",
-]`,
-		expectedConfig: &Config{
-			DNSResponseQueue: 1,
-			SelfDNSQueue:     100,
-			Filters: []FilterOptions{
-				{
-					Name:     selfFilterName,
-					DNSQueue: 100,
-					AllowedDomains: []string{
-						"oof",
-						"rab",
-					},
-				},
-				{
-					Name:         "foo",
-					TrafficQueue: 1001,
-					ReCacheEvery: time.Second,
-					CachedDomains: []string{
-						"oof",
-						"rab",
-					},
-				},
-			},
-		},
-		expectedErr: "",
-	},
-	{
-		testName: "valid allowedDomains and cachedDomains",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-reCacheEvery = "1s"
-cachedDomains = [
-	"oof",
-	"rab",
-]
-allowAnswersFor = "5s"
-allowedDomains = [
-	"foo",
-	"bar",
-	"baz.barf",
-]`,
-		expectedConfig: &Config{
-			DNSResponseQueue: 1,
-			SelfDNSQueue:     100,
-			Filters: []FilterOptions{
-				{
-					Name:     selfFilterName,
-					DNSQueue: 100,
-					AllowedDomains: []string{
-						"oof",
-						"rab",
-					},
-				},
-				{
-					Name:            "foo",
-					DNSQueue:        1000,
-					TrafficQueue:    1001,
-					ReCacheEvery:    time.Second,
-					AllowAnswersFor: 5 * time.Second,
-					AllowedDomains: []string{
-						"foo",
-						"bar",
-						"baz.barf",
-					},
-					CachedDomains: []string{
-						"oof",
-						"rab",
-					},
-				},
-			},
-		},
-		expectedErr: "",
-	},
-	{
-		testName: "cachedDomains is not empty",
-		configStr: `
-dnsResponseQueue = 1
-selfDNSQueue = 100
-
-[[filters]]
-name = "foo"
-dnsQueue = 1000
-trafficQueue = 1001
-reCacheEvery = "1s"
-cachedDomains = [
-	"oof",
-	"rab",
-]
-allowAnswersFor = "5s"
-allowedDomains = [
-	"foo",
-	"bar",
-	"baz.barf",
-]`,
-		expectedConfig: &Config{
-			DNSResponseQueue: 1,
-			SelfDNSQueue:     100,
-			Filters: []FilterOptions{
-				{
-					Name:           selfFilterName,
-					DNSQueue:       100,
-					AllowedDomains: []string{"oof", "rab"},
-				},
-				{
-					Name:            "foo",
-					DNSQueue:        1000,
-					TrafficQueue:    1001,
-					ReCacheEvery:    time.Second,
-					AllowAnswersFor: 5 * time.Second,
-					AllowedDomains: []string{
-						"foo",
-						"bar",
-						"baz.barf",
-					},
-					CachedDomains: []string{
-						"oof",
-						"rab",
-					},
-				},
-			},
-		},
-		expectedErr: "",
-	},
-	{
 		testName: "valid multiple filters",
 		configStr: `
 dnsResponseQueue = 1
-selfDNSQueue = 100
 
 [[filters]]
 name = "test1"
@@ -734,19 +388,6 @@ allowedDomains = [
 ]
 
 [[filters]]
-name = "test3"
-trafficQueue = 3001
-reCacheEvery = "1s"
-cachedDomains = [
-	"oof",
-	"rab",
-]
-cachedTargets = [
-	"buf",
-	"ruz",
-]
-
-[[filters]]
 name = "test4"
 dnsQueue = 4000
 trafficQueue = 4001
@@ -754,20 +395,7 @@ allowAnswersFor = "5s"
 allowAllDomains = true`,
 		expectedConfig: &Config{
 			DNSResponseQueue: 1,
-			SelfDNSQueue:     100,
 			Filters: []FilterOptions{
-				{
-					Name:     "self-filter",
-					DNSQueue: 100,
-					AllowedDomains: []string{
-						"oof",
-						"rab",
-					},
-					AllowedTargets: []string{
-						"buf",
-						"ruz",
-					},
-				},
 				{
 					Name:            "test1",
 					DNSQueue:        1000,
@@ -776,19 +404,6 @@ allowAllDomains = true`,
 					AllowedDomains: []string{
 						"foo",
 						"bar",
-					},
-				},
-				{
-					Name:         "test3",
-					TrafficQueue: 3001,
-					ReCacheEvery: time.Second,
-					CachedDomains: []string{
-						"oof",
-						"rab",
-					},
-					CachedTargets: []string{
-						"buf",
-						"ruz",
 					},
 				},
 				{
@@ -840,9 +455,6 @@ func generateConfig() *rapid.Generator[Config] {
 			DNSResponseQueue: rapid.Uint16Range(0, 100).Draw(t, "dnsResponseQueue"),
 			ResolveWithDoH:   rapid.Bool().Draw(t, "resolveWithDoH"),
 		}
-		if rapid.Bool().Draw(t, "setSelfDNSQueue") {
-			config.SelfDNSQueue = rapid.Uint16Range(1, 100).Draw(t, "selfDNSQueue")
-		}
 		if rapid.Bool().Draw(t, "setResolverIP") {
 			if rapid.Bool().Draw(t, "validResolverIP") {
 				if rapid.Bool().Draw(t, "ipv6") {
@@ -882,9 +494,6 @@ func generateConfig() *rapid.Generator[Config] {
 			if rapid.Bool().Draw(t, "setTrafficQueue") {
 				f.TrafficQueue = rapid.Uint16Range(1, 100).Draw(t, "trafficQueue")
 			}
-			if rapid.Bool().Draw(t, "setReCacheEvery") {
-				f.ReCacheEvery = time.Second * time.Duration(rapid.IntRange(1, 100).Draw(t, "reCacheEvery"))
-			}
 
 			numAllowedDomains := rapid.IntRange(0, 5).Draw(t, "numAllowedDomains")
 			f.AllowedDomains = make([]string, numAllowedDomains)
@@ -895,20 +504,6 @@ func generateConfig() *rapid.Generator[Config] {
 			f.AllowedTargets = make([]string, numAllowedTargets)
 			for j := range numAllowedTargets {
 				f.AllowedTargets[j] = GenDomainName().Draw(t, "allowedTarget")
-			}
-			if rapid.Bool().Draw(t, "setCachedDomains") {
-				numCachedDomains := rapid.IntRange(0, 5).Draw(t, "numCachedDomains")
-				f.CachedDomains = make([]string, numCachedDomains)
-				for j := range numCachedDomains {
-					f.CachedDomains[j] = GenDomainName().Draw(t, "cachedDomain")
-				}
-			}
-			if rapid.Bool().Draw(t, "setCachedTargets") {
-				numCachedTargets := rapid.IntRange(0, 5).Draw(t, "numCachedTargets")
-				f.CachedTargets = make([]string, numCachedTargets)
-				for j := range numCachedTargets {
-					f.CachedTargets[j] = GenDomainName().Draw(t, "cachedTarget")
-				}
 			}
 
 			numAllowedCIDRs := rapid.IntRange(0, 5).Draw(t, "numAllowedCIDRs")

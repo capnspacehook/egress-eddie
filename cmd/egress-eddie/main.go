@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -131,12 +130,9 @@ func main() {
 
 		allowedRules = append(allowedRules, landlock.ConnectTCP(port))
 	} else if config.ResolverIP == "" {
-		// Allow reading resolve.conf if we need to resolve domains and
-		// no resolver is specified.
-		caches := slices.ContainsFunc(config.Filters, func(f egresseddie.FilterOptions) bool {
-			return len(f.CachedDomains) > 0
-		})
-		if caches {
+		// Allow reading resolve.conf if no resolver is specified.
+		// TODO: fix logic
+		if false {
 			allowedRules = append(allowedRules, landlock.PathAccess(llsyscall.AccessFSReadFile, "/etc/resolv.conf"))
 		}
 	}
@@ -173,7 +169,7 @@ func main() {
 	// The seccomp filters are installed after nfqueues are opened so
 	// the related syscalls do not have to be allowed for the rest of
 	// the process's lifetime.
-	needsNetworking := config.ResolveWithDoH || config.SelfDNSQueue != 0
+	needsNetworking := config.ResolveWithDoH
 	numAllowedSyscalls, err := installSeccompFilters(logger, needsNetworking, config.ResolveWithDoH)
 	if err != nil {
 		logger.Error("error setting seccomp rules", zap.Error(err))

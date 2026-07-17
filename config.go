@@ -18,15 +18,10 @@ import (
 	"github.com/capnspacehook/egress-eddie/resolve"
 )
 
-const (
-	selfFilterName = "self-filter"
-
-	globTokens = `*?[]{}\`
-)
+const globTokens = `*?[]{}\`
 
 type Config struct {
 	DNSResponseQueue uint16
-	SelfDNSQueue     uint16
 	ResolverIP       string
 	ResolveWithDoH   bool
 	DoHURL           string
@@ -44,12 +39,9 @@ type FilterOptions struct {
 	TrafficQueue    uint16
 	AllowAllDomains bool
 	AllowAnswersFor time.Duration
-	ReCacheEvery    time.Duration
 
 	AllowedDomains []string
 	AllowedTargets []string
-	CachedDomains  []string
-	CachedTargets  []string
 
 	AllowedAnswerCIDRs    []netip.Prefix
 	DisallowedAnswerCIDRs []netip.Prefix
@@ -142,10 +134,8 @@ func checkConfig(config *Config) error {
 	}
 
 	var (
-		allCachedDomains []string
-		allCachedTargets []string
-		filterNames      = make(map[string]int)
-		filterQueues     = make(map[uint16]string)
+		filterNames  = make(map[string]int)
+		filterQueues = make(map[uint16]string)
 	)
 
 	// check individual filter options
@@ -153,15 +143,9 @@ func checkConfig(config *Config) error {
 		if filterOpt.Name == "" {
 			return fmt.Errorf(`filter #%d: "name" must be set`, i)
 		}
-		if filterOpt.Name == selfFilterName {
-			return fmt.Errorf("filter #%d: filter name %q is reserved and must not be used", i, selfFilterName)
-		}
 
-		if filterOpt.DNSQueue == 0 && len(filterOpt.CachedDomains) == 0 {
+		if filterOpt.DNSQueue == 0 {
 			return fmt.Errorf(`filter %q: "dnsQueue" must be set`, filterOpt.Name)
-		}
-		if filterOpt.DNSQueue != 0 && len(filterOpt.AllowedDomains) == 0 && len(filterOpt.CachedDomains) > 0 {
-			return fmt.Errorf(`filter %q: "dnsQueue" must not be set when "allowedDomains" is empty and "cachedDomains" is not empty`, filterOpt.Name)
 		}
 		if config.DNSResponseQueue == filterOpt.DNSQueue {
 			return fmt.Errorf(`filter %q: "dnsResponseQueue" and "dnsQueue" must be different`, filterOpt.Name)
@@ -178,7 +162,7 @@ func checkConfig(config *Config) error {
 			return fmt.Errorf(`filter %q: "dnsQueue" and "trafficQueue" must be different`, filterOpt.Name)
 		}
 
-		if len(filterOpt.AllowedDomains) == 0 && !filterOpt.AllowAllDomains && len(filterOpt.CachedDomains) == 0 {
+		if len(filterOpt.AllowedDomains) == 0 && !filterOpt.AllowAllDomains {
 			return fmt.Errorf(`filter %q: "allowedDomains" must not be empty`, filterOpt.Name)
 		}
 		if len(filterOpt.AllowedDomains) > 0 && filterOpt.AllowAllDomains {
@@ -192,27 +176,6 @@ func checkConfig(config *Config) error {
 		}
 		if filterOpt.AllowAnswersFor < 0 {
 			return fmt.Errorf(`filter %q: "allowAnswersFor" must not be negative`, filterOpt.Name)
-		}
-
-		// TODO: this might be a valid config
-		if len(filterOpt.CachedDomains) > 0 && filterOpt.AllowAllDomains {
-			return fmt.Errorf(`filter %q: "cachedDomains" must be empty when "allowAllDomains" is true`, filterOpt.Name)
-		}
-		if len(filterOpt.CachedTargets) > 0 && filterOpt.AllowAllDomains {
-			return fmt.Errorf(`filter %q: "cachedTargets" must be empty when "allowAllDomains" is true`, filterOpt.Name)
-		}
-
-		if len(filterOpt.CachedTargets) > 0 && len(filterOpt.CachedDomains) == 0 {
-			return fmt.Errorf(`filter %q: "cachedTargets" must be empty when "cachedDomains" is empty`, filterOpt.Name)
-		}
-		if filterOpt.ReCacheEvery == 0 && len(filterOpt.CachedDomains) > 0 {
-			return fmt.Errorf(`filter %q: "reCacheEvery" must be set when "cachedDomains" is not empty`, filterOpt.Name)
-		}
-		if filterOpt.ReCacheEvery != 0 && len(filterOpt.CachedDomains) == 0 {
-			return fmt.Errorf(`filter %q: "reCacheEvery" must not be set when "cachedDomains" is empty`, filterOpt.Name)
-		}
-		if filterOpt.ReCacheEvery < 0 {
-			return fmt.Errorf(`filter %q: "reCacheEvery" must not be negative`, filterOpt.Name)
 		}
 
 		for j, name := range filterOpt.AllowedDomains {
@@ -229,9 +192,6 @@ func checkConfig(config *Config) error {
 			}
 			config.Filters[i].allowedDomainMatchers = append(config.Filters[i].allowedDomainMatchers, g)
 
-			if slices.Contains(filterOpt.CachedDomains, name) {
-				return fmt.Errorf("filter %q: allowed domain name %q is specified as a domain name to be cached as well", filterOpt.Name, name)
-			}
 			if containsAfter(filterOpt.AllowedDomains, name, j) {
 				return fmt.Errorf("filter %q: allowed domain name %q is specified more than once", filterOpt.Name, name)
 			}
@@ -254,45 +214,8 @@ func checkConfig(config *Config) error {
 			if slices.Contains(filterOpt.AllowedDomains, name) {
 				return fmt.Errorf("filter %q: allowed target name %q is specified as an allowed domain name as well", filterOpt.Name, name)
 			}
-			if slices.Contains(filterOpt.CachedDomains, name) {
-				return fmt.Errorf("filter %q: allowed target name %q is specified as a domain name to be cached as well", filterOpt.Name, name)
-			}
-			if slices.Contains(filterOpt.CachedTargets, name) {
-				return fmt.Errorf("filter %q: allowed target name %q is specified as a target name to be cached as well", filterOpt.Name, name)
-			}
 			if containsAfter(filterOpt.AllowedTargets, name, j) {
 				return fmt.Errorf("filter %q: allowed target name %q is specified more than once", filterOpt.Name, name)
-			}
-		}
-
-		for j, name := range filterOpt.CachedDomains {
-			isPattern := strings.ContainsAny(name, globTokens)
-			if isPattern {
-				return fmt.Errorf("filter %q: domain name to be cached %q is a glob pattern, domain names to be cached must be exact domain names only", filterOpt.Name, name)
-			}
-
-			if err := validLowerDomainName(name); err != nil {
-				return fmt.Errorf("filter %q: domain name to be cached %q is invalid: domain name %w", filterOpt.Name, name, err)
-			}
-			if containsAfter(filterOpt.CachedDomains, name, j) {
-				return fmt.Errorf("filter %q: domain name to be cached %q is specified more than once", filterOpt.Name, name)
-			}
-		}
-
-		for j, name := range filterOpt.CachedTargets {
-			isPattern := strings.ContainsAny(name, globTokens)
-			if !isPattern {
-				if err := validLowerDomainName(name); err != nil {
-					return fmt.Errorf("filter %q: target name to be cached %q is invalid: domain name %w", filterOpt.Name, name, err)
-				}
-			}
-
-			if _, err := createDomainMatcher(name); err != nil {
-				return fmt.Errorf("filter %q: compiling target name to be cached pattern %q: %w", filterOpt.Name, name, err)
-			}
-
-			if containsAfter(filterOpt.CachedTargets, name, j) {
-				return fmt.Errorf("filter %q: target name to be cached %q is specified more than once", filterOpt.Name, name)
 			}
 		}
 
@@ -330,13 +253,6 @@ func checkConfig(config *Config) error {
 			}
 		}
 
-		if len(filterOpt.CachedDomains) > 0 {
-			allCachedDomains = append(allCachedDomains, filterOpt.CachedDomains...)
-		}
-		if len(filterOpt.CachedTargets) > 0 {
-			allCachedTargets = append(allCachedTargets, filterOpt.CachedTargets...)
-		}
-
 		filterNames[filterOpt.Name] = i
 		if filterOpt.DNSQueue != 0 {
 			filterQueues[filterOpt.DNSQueue] = filterOpt.Name
@@ -344,68 +260,6 @@ func checkConfig(config *Config) error {
 		if filterOpt.TrafficQueue != 0 {
 			filterQueues[filterOpt.TrafficQueue] = filterOpt.Name
 		}
-	}
-
-	if config.SelfDNSQueue == 0 && len(allCachedDomains) > 0 {
-		return errors.New(`"selfDNSQueue" must be set when at least one filter has a non-empty "cachedDomains"`)
-	}
-	if config.SelfDNSQueue != 0 && len(allCachedDomains) == 0 {
-		return errors.New(`"selfDNSQueue" must only be set when at least one filter has a non-empty "cachedDomains"`)
-	}
-
-	if config.DNSResponseQueue == config.SelfDNSQueue {
-		return errors.New(`"dnsResponseQueue" and "selfDNSQueue" must be different`)
-	}
-	for _, filter := range config.Filters {
-		if config.SelfDNSQueue != 0 && filter.DNSQueue != 0 && config.SelfDNSQueue == filter.DNSQueue {
-			return fmt.Errorf(`filter %q: "selfDNSQueue" and "dnsQueue" must be different`, filter.Name)
-		}
-		if config.SelfDNSQueue != 0 && filter.TrafficQueue != 0 && config.SelfDNSQueue == filter.TrafficQueue {
-			return fmt.Errorf(`filter %q: "selfDNSQueue" and "trafficQueue" must be different`, filter.Name)
-		}
-	}
-
-	// if 'selfDNSQueue' is specified, create a filter that will allow
-	// Egress Eddie to only make required DNS queries
-	if config.SelfDNSQueue != 0 {
-		selfFilter := FilterOptions{
-			Name:     selfFilterName,
-			DNSQueue: config.SelfDNSQueue,
-		}
-
-		if len(allCachedDomains) > 0 {
-			// this has no bearing on filtering logic, it's just so the
-			// config tests can assert the self-filter is build properly
-			selfFilter.AllowedDomains = allCachedDomains
-
-			selfFilter.allowedDomainMatchers = make([]glob.Glob, len(allCachedDomains))
-			for i, name := range allCachedDomains {
-				m, err := createDomainMatcher(name)
-				if err != nil {
-					return fmt.Errorf("compiling domain name to be cached pattern %q: %w", name, err)
-				}
-
-				selfFilter.allowedDomainMatchers[i] = m
-			}
-
-		}
-		if len(allCachedTargets) > 0 {
-			// this has no bearing on filtering logic, it's just so the
-			// config tests can assert the self-filter is build properly
-			selfFilter.AllowedTargets = allCachedTargets
-
-			selfFilter.allowedTargetMatchers = make([]glob.Glob, len(allCachedTargets))
-			for i, name := range allCachedTargets {
-				m, err := createDomainMatcher(name)
-				if err != nil {
-					return fmt.Errorf("compiling target name to be cached pattern %q: %w", name, err)
-				}
-
-				selfFilter.allowedTargetMatchers[i] = m
-			}
-		}
-
-		config.Filters = append([]FilterOptions{selfFilter}, config.Filters...)
 	}
 
 	return nil
