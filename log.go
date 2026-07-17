@@ -93,7 +93,7 @@ func (q dnsQuestion) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	}
 
 	enc.AddString("name", h.Name)
-	enc.AddString("class", qClassToString(h.Class))
+	enc.AddString("class", classToString(h.Class))
 	enc.AddString("type", rrTypeToString(dns.RRToType(q.RR)))
 	return nil
 }

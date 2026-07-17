@@ -641,16 +641,6 @@ func newDNSRequestCallback(f *filter) hookCreator {
 			}
 			logger := logger.With(zap.Stringer("conn.src", connID.Src), zap.Stringer("conn.dst", connID.Dst))
 
-			if reqMsg.Opcode != dns.OpcodeQuery {
-				logger.Warn("dropping DNS request with non-query opcode", dnsFields(reqMsg, f.fullDNSLogging)...)
-				return dropVerdict
-			}
-			// drop DNS replies, they shouldn't be going to this filter
-			if reqMsg.Response || len(reqMsg.Answer) > 0 || len(reqMsg.Ns) > 0 {
-				logger.Warn("dropping DNS response sent to DNS request filter", dnsFields(reqMsg, f.fullDNSLogging)...)
-				return dropVerdict
-			}
-
 			// validate DNS request questions are for allowed
 			// domains, drop them otherwise
 			ri, err := f.validateDNSRequest(reqMsg)
@@ -714,13 +704,20 @@ func newDNSRequestCallback(f *filter) hookCreator {
 }
 
 func (f *filter) validateDNSRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) {
+	if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
+		return types.RequestInfo{}, errors.New("DNS response sent as request")
+	}
+
 	ri, err := types.NewRequestInfo(dnsMsg)
 	if err != nil {
 		return types.RequestInfo{}, err
 	}
 
+	if ri.Opcode != dns.OpcodeQuery {
+		return types.RequestInfo{}, fmt.Errorf("question opcode %s is not QUERY", opcodeToString(dnsMsg.Opcode))
+	}
 	if ri.Class != dns.ClassINET {
-		return types.RequestInfo{}, fmt.Errorf("question class %s is not INET", qClassToString(ri.Class))
+		return types.RequestInfo{}, fmt.Errorf("question class %s is not INET", classToString(ri.Class))
 	}
 	if !slices.Contains(allowedRRTypes, ri.Type) {
 		return types.RequestInfo{}, fmt.Errorf("question type %s is not allowed", rrTypeToString(ri.Type))
@@ -803,7 +800,7 @@ func (f *filter) validateDNSAnswers(dnsMsg *dns.Msg) error {
 		}
 
 		if h.Class != dns.ClassINET {
-			return fmt.Errorf("answer RR class %s is not INET", qClassToString(h.Class))
+			return fmt.Errorf("answer RR class %s is not INET", classToString(h.Class))
 		}
 
 		rrType := dns.RRToType(a)

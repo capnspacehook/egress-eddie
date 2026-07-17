@@ -11,12 +11,17 @@ import (
 )
 
 var (
+	lowerOpcodeStrings   map[uint8]string
 	lowerClassStrings    map[uint16]string
 	lowerTypeStrings     map[uint16]string
 	lowerEDNSCodeStrings map[uint16]string
 )
 
 func init() {
+	lowerOpcodeStrings = make(map[uint8]string, len(dns.OpcodeToString))
+	for k, v := range dns.OpcodeToString {
+		lowerOpcodeStrings[k] = strings.ToLower(v)
+	}
 	lowerClassStrings = make(map[uint16]string, len(dns.ClassToString))
 	for k, v := range dns.ClassToString {
 		lowerClassStrings[k] = strings.ToLower(v)
@@ -96,7 +101,15 @@ func prepareDomainName(domain string) string {
 	return strings.ToLower(domain)
 }
 
-func qClassToString(qClass uint16) string {
+func opcodeToString(qOpcode uint8) string {
+	opcodeName, ok := lowerOpcodeStrings[qOpcode]
+	if ok {
+		return opcodeName
+	}
+	return "opcode" + strconv.Itoa(int(qOpcode))
+}
+
+func classToString(qClass uint16) string {
 	className, ok := lowerClassStrings[qClass]
 	if ok {
 		return className
