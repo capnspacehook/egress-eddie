@@ -41,7 +41,6 @@ const (
 	// queue numbers for the single test filter
 	qInbound = 1
 	qDNSReq  = 100
-	qTraffic = 200
 
 	propConfig = `
 dnsResponseQueue = 1
@@ -49,7 +48,6 @@ dnsResponseQueue = 1
 [[filters]]
 name = "prop"
 dnsQueue = 100
-trafficQueue = 200
 allowAnswersFor = "10s"
 allowedDomains = ["allowed.test"]
 allowedTargets = ["target.test"]`
@@ -337,16 +335,16 @@ func testFilterState(t *rapid.T) {
 				settleAndCheck()
 			},
 			"traffic": func(t *rapid.T) {
-				ipv6 := rapid.Bool().Draw(t, "ipv6")
+				// ipv6 := rapid.Bool().Draw(t, "ipv6")
 
-				src := genTrafficIP(t, m, ipv6, "src")
-				dst := genTrafficIP(t, m, ipv6, "dst")
-				_, accept := m.allowedIPs[dst]
+				// src := genTrafficIP(t, m, ipv6, "src")
+				// dst := genTrafficIP(t, m, ipv6, "dst")
+				// _, accept := m.allowedIPs[dst]
 
-				packet := buildTrafficPacket(t, ipv6, src, dst)
-				v, gotV := d.deliver(qTraffic, drawConnState(t), ipv6, packet)
-				assertVerdict(t, gotV, v, accept)
-				settleAndCheck()
+				// packet := buildTrafficPacket(t, ipv6, src, dst)
+				// v, gotV := d.deliver(qTraffic, drawConnState(t), ipv6, packet)
+				// assertVerdict(t, gotV, v, accept)
+				// settleAndCheck()
 			},
 			"advance time": func(t *rapid.T) {
 				secs := rapid.IntRange(1, 70).Draw(t, "secs")

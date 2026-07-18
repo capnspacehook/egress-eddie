@@ -128,7 +128,6 @@ func setupFilters(tb testing.TB) {
 			{
 				Name:            "test",
 				DNSQueue:        1000,
-				TrafficQueue:    1001,
 				AllowAnswersFor: 5 * time.Second,
 				AllowedDomains:  []string{"*.domain.com", "domain.com"},
 			},
@@ -172,24 +171,6 @@ func BenchmarkDNSFilters(b *testing.B) {
 			mockEnforcers[1].hook(nfqueue.Attribute{
 				PacketID:   new(uint32(420)),
 				CtInfo:     new(uint32(stateEstablished)),
-				HwProtocol: new(packet.hwProto),
-				Payload:    new(packet.payload),
-			})
-		}
-	}
-}
-
-func BenchmarkGenericFilter(b *testing.B) {
-	b.ReportAllocs()
-
-	packets := createPackets(b, false)
-	setupFilters(b)
-
-	for b.Loop() {
-		for _, packet := range packets {
-			mockEnforcers[1001].hook(nfqueue.Attribute{
-				PacketID:   new(uint32(420)),
-				CtInfo:     new(uint32(stateNew)),
 				HwProtocol: new(packet.hwProto),
 				Payload:    new(packet.payload),
 			})

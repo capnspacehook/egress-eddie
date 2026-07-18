@@ -10,11 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/anmitsu/go-shlex"
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/matryer/is"
 	"go.uber.org/goleak"
@@ -49,7 +49,6 @@ dnsResponseQueue = 1
 [[filters]]
 name = "test"
 dnsQueue = 1000
-trafficQueue = 1001
 allowAnswersFor = "3s"
 allowedDomains = [
 	"google.com",
@@ -72,11 +71,31 @@ allowedTargets = [
 	initFilters(
 		t,
 		configStr,
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 1",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 1000",
-			"-A OUTPUT -p tcp --dport 443 -m state --state NEW -j NFQUEUE --queue-num 1001",
-		},
+		`
+table inet egress-eddie {
+	set v4 {
+		type ipv4_addr
+		flags timeout
+	}
+
+	set v6 {
+		type ipv6_addr
+		flags timeout
+	}
+
+	chain ingress {
+		type filter hook input priority 0; policy accept
+		udp sport 53 ct state established queue to 1
+	}
+
+	chain egress {
+		type filter hook output priority 0; policy accept
+		udp dport 53 ct state new,established queue to 1000
+		tcp dport 443 ip daddr @v4 ct state new accept
+		tcp dport 443 ip6 daddr @v6 ct state new  accept
+		tcp dport 443 ct state new drop
+	}
+}`,
 	)
 	client4, client6 := getHTTPClients()
 
@@ -184,36 +203,77 @@ func TestIntegrationAllowAll(t *testing.T) {
 [[filters]]
 name = "test"
 dnsQueue = 100
-trafficQueue = 1000
 allowAnswersFor = "1m"
 allowAllDomains = true`
 
 	tests := []struct {
-		name          string
-		globalConfig  string
-		iptablesRules []string
+		name         string
+		globalConfig string
+		ruleset      string
 	}{
 		{
 			name: "udp",
 			globalConfig: `
 dnsResponseQueue = 1`,
-			iptablesRules: []string{
-				"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 1",
-				"-A OUTPUT -p udp --dport 53 -m state --state NEW,ESTABLISHED -j NFQUEUE --queue-num 100",
-				"-A OUTPUT -p tcp --dport 80 -m state --state NEW -j NFQUEUE --queue-num 1000",
-			},
-		}, {
+			ruleset: `
+table inet egress-eddie {
+	set v4 {
+		type ipv4_addr
+		flags timeout
+	}
+
+	set v6 {
+		type ipv6_addr
+		flags timeout
+	}
+
+	chain ingress {
+		type filter hook input priority 0; policy accept
+		udp sport 53 ct state established queue to 1
+	}
+
+	chain egress {
+		type filter hook output priority 0; policy accept
+		udp dport 53 ct state new,established queue to 100
+		tcp dport 80 ip daddr @v4 ct state new accept
+		tcp dport 80 ip6 daddr @v6 ct state new accept
+		tcp dport 80 ct state new drop
+	}
+}`,
+		},
+
+		{
 			name: "doh",
 			globalConfig: `
 dnsResponseQueue = 1
 resolveWithDoH = true
 dohURL = "https://1.1.1.1"
 dohServerName = "one.one.one.one"`,
-			iptablesRules: []string{
-				"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j ACCEPT",
-				"-A OUTPUT -p udp --dport 53 -m state --state NEW,ESTABLISHED -j NFQUEUE --queue-num 100",
-				"-A OUTPUT -p tcp --dport 80 -m state --state NEW -j NFQUEUE --queue-num 1000",
-			},
+			ruleset: `
+table inet egress-eddie {
+	set v4 {
+		type ipv4_addr
+		flags timeout
+	}
+
+	set v6 {
+		type ipv6_addr
+		flags timeout
+	}
+
+	chain ingress {
+		type filter hook input priority 0; policy accept
+		udp sport 53 ct state established queue to 1
+	}
+
+	chain egress {
+		type filter hook output priority 0; policy accept
+		udp dport 53 ct state new,established queue to 100
+		tcp dport 80 ip daddr @v4 ct state new accept
+		tcp dport 80 ip6 daddr @v6 ct state new accept
+		tcp dport 80 ct state new drop
+	}
+}`,
 		},
 	}
 
@@ -222,7 +282,7 @@ dohServerName = "one.one.one.one"`,
 			initFilters(
 				t,
 				tt.globalConfig+configFilters,
-				tt.iptablesRules,
+				tt.ruleset,
 			)
 			client4, client6 := getHTTPClients()
 
@@ -285,18 +345,13 @@ allowedDomains = [
 			t.Log("finished DNS request queue")
 			finishedAt <- time.Now()
 		}()
-		go func() {
-			mockEnforcers[testFilter.TrafficQueue].hook(nfqueue.Attribute{})
-			t.Log("finished generic queue")
-			finishedAt <- time.Now()
-		}()
 
 		time.Sleep(time.Second)
 		startedAt := time.Now()
 		f.Start()
 		t.Log("starting filters")
 
-		for range 3 {
+		for range 2 {
 			t := <-finishedAt
 			is.True(t.After(startedAt)) // packet handling should have finished after filters were started
 		}
@@ -319,18 +374,18 @@ allowedDomains = [
 	})
 }
 
-func initFilters(t *testing.T, configStr string, iptablesRules []string) {
+func initFilters(t *testing.T, configStr, ruleset string) {
 	t.Helper()
 
 	switch {
 	case *binaryTests:
-		initBinaryFilters(t, configStr, iptablesRules)
+		initBinaryFilters(t, configStr, ruleset)
 	default:
-		initStandardFilters(t, configStr, iptablesRules)
+		initStandardFilters(t, configStr, ruleset)
 	}
 }
 
-func initBinaryFilters(t *testing.T, configStr string, iptablesRules []string) {
+func initBinaryFilters(t *testing.T, configStr, ruleset string) {
 	t.Helper()
 
 	if _, err := exec.LookPath(*eddieBinary); err != nil {
@@ -352,10 +407,8 @@ func initBinaryFilters(t *testing.T, configStr string, iptablesRules []string) {
 		t.Fatalf("closing config file: %v", err)
 	}
 
-	iptablesCmd(t, "-F")
-	for _, command := range iptablesRules {
-		iptablesCmd(t, command)
-	}
+	nftCmd(t, "flush ruleset")
+	nftCmd(t, ruleset)
 
 	eddieCmd := exec.Command(*eddieBinary, "-c", configPath, "-d", "-f")
 	eddieCmd.Stdout = os.Stdout
@@ -395,11 +448,11 @@ func initBinaryFilters(t *testing.T, configStr string, iptablesRules []string) {
 			_ = eddieCmd.Process.Kill()
 		}
 
-		iptablesCmd(t, "-F")
+		nftCmd(t, "flush ruleset")
 	})
 }
 
-func initStandardFilters(t *testing.T, configStr string, iptablesRules []string) {
+func initStandardFilters(t *testing.T, configStr, ruleset string) {
 	t.Helper()
 
 	config, err := parseConfigBytes([]byte(configStr))
@@ -407,10 +460,8 @@ func initStandardFilters(t *testing.T, configStr string, iptablesRules []string)
 		t.Fatalf("parsing config: %v", err)
 	}
 
-	iptablesCmd(t, "-F")
-	for _, command := range iptablesRules {
-		iptablesCmd(t, command)
-	}
+	nftCmd(t, "flush ruleset")
+	nftCmd(t, ruleset)
 
 	logCfg := zap.NewProductionConfig()
 	logCfg.OutputPaths = []string{"stderr"}
@@ -434,25 +485,17 @@ func initStandardFilters(t *testing.T, configStr string, iptablesRules []string)
 	t.Cleanup(func() {
 		cancel()
 		filters.Stop()
-		iptablesCmd(t, "-F")
+		nftCmd(t, "flush ruleset")
 	})
 }
 
-func iptablesCmd(t *testing.T, args string) {
+func nftCmd(t *testing.T, ruleset string) {
 	t.Helper()
 
-	splitArgs, err := shlex.Split(args, true)
-	if err != nil {
-		t.Fatalf("spitting command %v: %v", args, err)
-	}
-
-	if err := exec.Command("iptables", splitArgs...).Run(); err != nil {
-		t.Fatalf("running command %v: %v", args, err)
-	}
-	if *enableIPv6 {
-		if err := exec.Command("ip6tables", splitArgs...).Run(); err != nil {
-			t.Fatalf("running command %v: %v", args, err)
-		}
+	cmd := exec.Command("nft", "-f", "-", ruleset)
+	cmd.Stdin = strings.NewReader(ruleset)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("running command %s: %v", cmd, err)
 	}
 }
 

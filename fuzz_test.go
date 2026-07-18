@@ -61,7 +61,6 @@ dnsResponseQueue = 1
 [[filters]]
 name = "fuzz"
 dnsQueue = 1000
-trafficQueue = 1001
 allowAnswersFor = "1s"
 allowedDomains = [
 	"foo",
@@ -92,7 +91,6 @@ allowedDomains = [
 	dnsQueues := []uint16{
 		config.Filters[0].DNSQueue,
 		config.DNSResponseQueue,
-		config.Filters[0].TrafficQueue,
 	}
 
 	packetID := uint32(1)

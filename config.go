@@ -36,7 +36,6 @@ type Config struct {
 type FilterOptions struct {
 	Name            string
 	DNSQueue        uint16
-	TrafficQueue    uint16
 	AllowAllDomains bool
 	AllowAnswersFor time.Duration
 
@@ -151,17 +150,6 @@ func checkConfig(config *Config) error {
 			return fmt.Errorf(`filter %q: "dnsResponseQueue" and "dnsQueue" must be different`, filterOpt.Name)
 		}
 
-		if filterOpt.TrafficQueue == 0 {
-			return fmt.Errorf(`filter %q: "trafficQueue" must be set`, filterOpt.Name)
-		}
-		if config.DNSResponseQueue == filterOpt.TrafficQueue {
-			return fmt.Errorf(`filter %q: "dnsResponseQueue" and "trafficQueue" must be different`, filterOpt.Name)
-		}
-
-		if filterOpt.DNSQueue != 0 && filterOpt.TrafficQueue != 0 && filterOpt.DNSQueue == filterOpt.TrafficQueue {
-			return fmt.Errorf(`filter %q: "dnsQueue" and "trafficQueue" must be different`, filterOpt.Name)
-		}
-
 		if len(filterOpt.AllowedDomains) == 0 && !filterOpt.AllowAllDomains {
 			return fmt.Errorf(`filter %q: "allowedDomains" must not be empty`, filterOpt.Name)
 		}
@@ -247,19 +235,12 @@ func checkConfig(config *Config) error {
 				return fmt.Errorf(`filter %q: "dnsQueue" %d is already used by filter %q`, filterOpt.Name, filterOpt.DNSQueue, name)
 			}
 		}
-		if filterOpt.TrafficQueue != 0 {
-			if name, ok := filterQueues[filterOpt.TrafficQueue]; ok {
-				return fmt.Errorf(`filter %q: "trafficQueue" %d is already used by filter %q`, filterOpt.Name, filterOpt.TrafficQueue, name)
-			}
-		}
 
 		filterNames[filterOpt.Name] = i
 		if filterOpt.DNSQueue != 0 {
 			filterQueues[filterOpt.DNSQueue] = filterOpt.Name
 		}
-		if filterOpt.TrafficQueue != 0 {
-			filterQueues[filterOpt.TrafficQueue] = filterOpt.Name
-		}
+
 	}
 
 	return nil

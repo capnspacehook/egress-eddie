@@ -9,6 +9,7 @@ require (
 	github.com/capnspacehook/glob v0.0.0-20260626023508-ee0ef131248e
 	github.com/capnspacehook/singleflight-generic v0.0.0-20260710115154-f2486bf60499
 	github.com/florianl/go-nfqueue/v2 v2.1.0
+	github.com/google/nftables v0.3.0
 	github.com/gopacket/gopacket v1.6.1
 	github.com/landlock-lsm/go-landlock v0.9.0
 	github.com/mdlayher/netlink v1.11.2
@@ -19,7 +20,6 @@ require (
 
 // Test dependencies
 require (
-	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
 	github.com/matryer/is v1.4.1
 	go.uber.org/goleak v1.3.0
 	pgregory.net/rapid v1.3.0
