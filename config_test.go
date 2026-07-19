@@ -13,8 +13,7 @@ import (
 func generateConfig() *rapid.Generator[Config] {
 	return rapid.Custom(func(t *rapid.T) Config {
 		config := Config{
-			DNSResponseQueue: rapid.Uint16Range(0, 100).Draw(t, "dnsResponseQueue"),
-			ResolveWithDoH:   rapid.Bool().Draw(t, "resolveWithDoH"),
+			ResolveWithDoH: rapid.Bool().Draw(t, "resolveWithDoH"),
 		}
 		if rapid.Bool().Draw(t, "setResolverIP") {
 			if rapid.Bool().Draw(t, "validResolverIP") {
@@ -50,7 +49,7 @@ func generateConfig() *rapid.Generator[Config] {
 				AllowAnswersFor: time.Second * time.Duration(rapid.IntRange(0, 100).Draw(t, "allowAnswersFor")),
 			}
 			if rapid.Bool().Draw(t, "setDNSQueue") {
-				f.DNSQueue = rapid.Uint16Range(1, 100).Draw(t, "dnsQueue")
+				f.ListenPort = rapid.Uint16Range(1, 100).Draw(t, "dnsQueue")
 			}
 
 			numAllowedDomains := rapid.IntRange(0, 5).Draw(t, "numAllowedDomains")

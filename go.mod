@@ -4,15 +4,13 @@ go 1.26.4
 
 require (
 	code.dny.dev/ssrf v0.3.0
-	codeberg.org/miekg/dns v0.6.83
+	codeberg.org/miekg/dns v0.6.85-0.20260719080845-1db1230d9666
 	github.com/BurntSushi/toml v1.6.0
 	github.com/capnspacehook/glob v0.0.0-20260626023508-ee0ef131248e
 	github.com/capnspacehook/singleflight-generic v0.0.0-20260710115154-f2486bf60499
-	github.com/florianl/go-nfqueue/v2 v2.1.0
 	github.com/google/nftables v0.3.0
 	github.com/gopacket/gopacket v1.6.1
 	github.com/landlock-lsm/go-landlock v0.9.0
-	github.com/mdlayher/netlink v1.11.2
 	go.uber.org/zap v1.27.1
 	golang.org/x/sys v0.46.0
 	gvisor.dev/gvisor v0.0.0-20260624000029-d10071d63566
@@ -21,12 +19,12 @@ require (
 // Test dependencies
 require (
 	github.com/matryer/is v1.4.1
-	go.uber.org/goleak v1.3.0
 	pgregory.net/rapid v1.3.0
 )
 
 require (
 	github.com/google/go-cmp v0.7.0 // indirect
+	github.com/mdlayher/netlink v1.11.2 // indirect
 	github.com/mdlayher/socket v0.6.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/crypto v0.50.0 // indirect

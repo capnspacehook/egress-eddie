@@ -10,16 +10,13 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
-	"sync"
+	"syscall"
 	"time"
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsconf"
 	"codeberg.org/miekg/dns/dnshttp"
 	"github.com/capnspacehook/singleflight-generic"
-	"github.com/florianl/go-nfqueue/v2"
-	"github.com/gopacket/gopacket"
-	"github.com/gopacket/gopacket/layers"
 	"golang.org/x/sys/unix"
 
 	"github.com/capnspacehook/egress-eddie/types"
@@ -36,18 +33,8 @@ const (
 type DNSSender interface {
 	// SendRequest sends a DNS request and returns the response.
 	SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error)
-	// ResponsesValidated reports whether the DNS responses are validated
-	// before they're returned.
-	ResponsesValidated() bool
 	// TransportType returns the network protocol used to send DNS requests.
 	TransportType() string
-}
-
-type ValidateRespCallback func(req, resp *dns.Msg) error
-
-type lookupResult struct {
-	resp *dns.Msg
-	err  error
 }
 
 type singleFlightSender struct {
@@ -68,7 +55,7 @@ func NewSingleFlightSender(sender DNSSender) DNSSender {
 
 // TODO: key off of the cookie as well if if needed
 func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
-	ri, err := types.NewRequestInfo(dnsReq)
+	ri, err := types.NewRequestInfo(dnsReq, false)
 	if err != nil {
 		return nil, err
 	}
@@ -95,10 +82,6 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (
 	return respCopy, nil
 }
 
-func (s *singleFlightSender) ResponsesValidated() bool {
-	return s.sender.ResponsesValidated()
-}
-
 func (s *singleFlightSender) TransportType() string {
 	return s.sender.TransportType()
 }
@@ -112,6 +95,22 @@ type udpSender struct {
 func NewUDPSender(resolverHost string) (DNSSender, error) {
 	ur := udpSender{
 		client: dns.NewClient(),
+	}
+	ur.client.Dialer = &net.Dialer{
+		// matches miekg/dns's default transport settings
+		Timeout:   5 * time.Second,
+		KeepAlive: 3 * time.Second,
+		// TODO: make configurable
+		Control: func(network, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0xee)
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
 	}
 
 	if resolverHost != "" {
@@ -146,19 +145,23 @@ func (u *udpSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *
 			}
 
 			dnsResp, _, err = u.client.Exchange(ctx, dnsReq, "udp", addr)
-			if err == nil {
+			if err != nil {
+				continue
+			}
+
+			if dnsResp.Truncated {
+				// if the response was truncated, we need to retry over TCP
+				dnsReq.UDPSize = 0
+				dnsResp, _, err = u.client.Exchange(ctx, dnsReq, "tcp", addr)
+				if err == nil {
+					return dnsResp, nil
+				}
 				return dnsResp, nil
 			}
 		}
 	}
 
 	return
-}
-
-func (u *udpSender) ResponsesValidated() bool {
-	// the self-filter should validate all responses before we receive
-	// them so this is true
-	return true
 }
 
 func (u *udpSender) TransportType() string {
@@ -188,17 +191,30 @@ func NewDoHSender(resolverURL, serverName string) (DNSSender, error) {
 		}
 		port = int(p)
 	}
+	addr := netip.AddrPortFrom(ip, uint16(port))
+
+	dialer := &net.Dialer{
+		// matches miekg/dns's default transport settings
+		Timeout:   5 * time.Second,
+		KeepAlive: 3 * time.Second,
+		// TODO: make configurable
+		Control: func(network, address string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0xee)
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
 
 	c := http.Client{
 		Transport: &http.Transport{
 			// ensure the IP is dialed directly
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				addr := net.TCPAddr{
-					IP:   ip.AsSlice(),
-					Port: port,
-					Zone: ip.Zone(),
-				}
-				return net.DialTCP("tcp", nil, &addr)
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialTCP(ctx, "tcp", netip.AddrPort{}, addr)
 			},
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
@@ -251,162 +267,6 @@ func (d *dohSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (*dns.Msg,
 	return dnsResp, nil
 }
 
-func (d *dohSender) ResponsesValidated() bool {
-	// the self-filter can't read DoH traffic so responses are not
-	// validated
-	return false
-}
-
 func (d *dohSender) TransportType() string {
 	return "https"
-}
-
-// DNSInjector injects synthetic DNS responses back to a client, used when
-// proxying requests over DoH.
-type DNSInjector interface {
-	// InjectResponse crafts and sends a UDP packet containing dnsResp to the
-	// client identified by srcAddr, appearing to come from dstAddr.
-	InjectResponse(dnsResp *dns.Msg, connID types.ConnectionID, attr nfqueue.Attribute) error
-	Close() error
-}
-
-type rawInjector struct {
-	mtx    sync.RWMutex
-	closed bool
-
-	loIface *net.Interface
-	socket  int
-}
-
-func NewDNSInjector() (DNSInjector, error) {
-	sock, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("creating raw socket: %w", err)
-	}
-
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return nil, fmt.Errorf("getting network interfaces: %w", err)
-	}
-	if len(ifaces) == 0 {
-		return nil, errors.New("no network interfaces found")
-	}
-
-	var loIface *net.Interface
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagLoopback != 0 {
-			loIface = &iface
-			break
-		}
-	}
-
-	return &rawInjector{
-		loIface: loIface,
-		socket:  sock,
-	}, nil
-}
-
-func (d *rawInjector) Close() error {
-	d.mtx.Lock()
-	defer d.mtx.Unlock()
-
-	d.closed = true
-
-	return unix.Close(d.socket)
-}
-
-type netPacket interface {
-	gopacket.SerializableLayer
-	gopacket.NetworkLayer
-}
-
-func (d *rawInjector) InjectResponse(dnsResp *dns.Msg, connID types.ConnectionID, attr nfqueue.Attribute) error {
-	d.mtx.RLock()
-	defer d.mtx.RUnlock()
-
-	if d.closed {
-		return errors.New("socket is closed")
-	}
-
-	var srcMAC, dstMAC net.HardwareAddr
-	var sa *unix.SockaddrLinklayer
-	if attr.HwAddr != nil {
-		if attr.PhysInDev == nil && attr.InDev == nil {
-			return errors.New("inDev and physInDev are nil")
-		}
-		var ifaceIDx int
-		if attr.PhysInDev != nil {
-			ifaceIDx = int(*attr.PhysInDev)
-		} else {
-			ifaceIDx = int(*attr.InDev)
-		}
-
-		iface, err := net.InterfaceByIndex(ifaceIDx)
-		if err != nil {
-			return fmt.Errorf("looking up interface: %w", err)
-		}
-
-		srcMAC = iface.HardwareAddr
-		dstMAC = net.HardwareAddr(*attr.HwAddr)
-		sa = &unix.SockaddrLinklayer{Ifindex: ifaceIDx}
-	} else {
-		// gopacket requires the MACs to have a length of 6 but they don't
-		// need to be populated, the kernel will ignore them
-		srcMAC = make(net.HardwareAddr, 6)
-		dstMAC = make(net.HardwareAddr, 6)
-
-		sa = &unix.SockaddrLinklayer{Ifindex: d.loIface.Index}
-	}
-
-	ethLayer := &layers.Ethernet{
-		SrcMAC: srcMAC,
-		DstMAC: dstMAC,
-	}
-
-	var ipLayer netPacket
-	if connID.Src.Addr().Is6() {
-		ethLayer.EthernetType = layers.EthernetTypeIPv6
-		ipLayer = &layers.IPv6{
-			Version:    6,
-			HopLimit:   64,
-			NextHeader: layers.IPProtocolUDP,
-			SrcIP:      connID.Dst.Addr().AsSlice(),
-			DstIP:      connID.Src.Addr().AsSlice(),
-		}
-	} else {
-		ethLayer.EthernetType = layers.EthernetTypeIPv4
-		ipLayer = &layers.IPv4{
-			Version:  4,
-			TTL:      64,
-			Protocol: layers.IPProtocolUDP,
-			SrcIP:    connID.Dst.Addr().AsSlice(),
-			DstIP:    connID.Src.Addr().AsSlice(),
-		}
-	}
-	udpLayer := &layers.UDP{
-		SrcPort: layers.UDPPort(connID.Dst.Port()),
-		DstPort: layers.UDPPort(connID.Src.Port()),
-	}
-	if err := udpLayer.SetNetworkLayerForChecksum(ipLayer); err != nil {
-		return fmt.Errorf("setting UDP checksum layer: %w", err)
-	}
-	if err := dnsResp.Pack(); err != nil {
-		return fmt.Errorf("encoding dns response: %w", err)
-	}
-
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{
-		FixLengths:       true,
-		ComputeChecksums: true,
-	}
-	err := gopacket.SerializeLayers(buf, opts, ethLayer, ipLayer, udpLayer, gopacket.Payload(dnsResp.Data))
-	if err != nil {
-		return fmt.Errorf("encoding packet: %w", err)
-	}
-
-	if err := unix.Sendto(d.socket, buf.Bytes(), 0, sa); err != nil {
-		return fmt.Errorf("sending packet: %w", err)
-	}
-
-	return nil
 }

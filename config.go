@@ -21,21 +21,20 @@ import (
 const globTokens = `*?[]{}\`
 
 type Config struct {
-	DNSResponseQueue uint16
-	ResolverIP       string
-	ResolveWithDoH   bool
-	DoHURL           string
-	DoHServerName    string
-	Filters          []FilterOptions
+	TableName      string
+	ResolverIP     string
+	ResolveWithDoH bool
+	DoHURL         string
+	DoHServerName  string
 
-	enforcerCreator enforcerCreator
-	sender          resolve.DNSSender
-	injector        resolve.DNSInjector
+	Filters []FilterOptions
+
+	sender resolve.DNSSender
 }
 
 type FilterOptions struct {
 	Name            string
-	DNSQueue        uint16
+	ListenPort      uint16
 	AllowAllDomains bool
 	AllowAnswersFor time.Duration
 
@@ -90,8 +89,9 @@ func checkConfig(config *Config) error {
 	if len(config.Filters) == 0 {
 		return errors.New("at least one filter must be specified")
 	}
-	if config.DNSResponseQueue == 0 {
-		return errors.New(`"dnsResponseQueue" must be set`)
+
+	if config.TableName == "" {
+		return errors.New(`"tableName" must be set`)
 	}
 
 	if !config.ResolveWithDoH {
@@ -143,11 +143,8 @@ func checkConfig(config *Config) error {
 			return fmt.Errorf(`filter #%d: "name" must be set`, i)
 		}
 
-		if filterOpt.DNSQueue == 0 {
-			return fmt.Errorf(`filter %q: "dnsQueue" must be set`, filterOpt.Name)
-		}
-		if config.DNSResponseQueue == filterOpt.DNSQueue {
-			return fmt.Errorf(`filter %q: "dnsResponseQueue" and "dnsQueue" must be different`, filterOpt.Name)
+		if filterOpt.ListenPort == 0 {
+			return fmt.Errorf(`filter %q: "listenPort" must be set`, filterOpt.Name)
 		}
 
 		if len(filterOpt.AllowedDomains) == 0 && !filterOpt.AllowAllDomains {
@@ -230,15 +227,15 @@ func checkConfig(config *Config) error {
 		if idx, ok := filterNames[filterOpt.Name]; ok {
 			return fmt.Errorf(`filter #%d: filter name %q is already used by filter #%d`, i, filterOpt.Name, idx)
 		}
-		if filterOpt.DNSQueue != 0 {
-			if name, ok := filterQueues[filterOpt.DNSQueue]; ok {
-				return fmt.Errorf(`filter %q: "dnsQueue" %d is already used by filter %q`, filterOpt.Name, filterOpt.DNSQueue, name)
+		if filterOpt.ListenPort != 0 {
+			if name, ok := filterQueues[filterOpt.ListenPort]; ok {
+				return fmt.Errorf(`filter %q: "listenPort" %d is already used by filter %q`, filterOpt.Name, filterOpt.ListenPort, name)
 			}
 		}
 
 		filterNames[filterOpt.Name] = i
-		if filterOpt.DNSQueue != 0 {
-			filterQueues[filterOpt.DNSQueue] = filterOpt.Name
+		if filterOpt.ListenPort != 0 {
+			filterQueues[filterOpt.ListenPort] = filterOpt.Name
 		}
 
 	}

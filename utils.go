@@ -6,7 +6,6 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
-	"github.com/florianl/go-nfqueue/v2"
 	"go.uber.org/zap"
 )
 
@@ -33,23 +32,6 @@ func init() {
 	lowerEDNSCodeStrings = make(map[uint16]string, len(dns.CodeToString))
 	for k, v := range dns.CodeToString {
 		lowerEDNSCodeStrings[k] = strings.ToLower(v)
-	}
-}
-
-func connIsEstablished(state uint32) bool {
-	return state == stateEstablished || state == stateRelated || state == stateEstablishedReply || state == stateRelatedReply
-}
-
-func setVerdict(logger *zap.Logger, e enforcer, attr nfqueue.Attribute, v verdict, permissiveMode bool) {
-	if v == ignoreVerdict {
-		return
-	}
-	if permissiveMode {
-		v = nfqueue.NfAccept
-	}
-
-	if err := e.SetVerdict(*attr.PacketID, int(v)); err != nil {
-		logger.Error("setting verdict", zap.Error(err))
 	}
 }
 
@@ -132,12 +114,16 @@ func ednsCodeToString(code uint16) string {
 	return "code" + strconv.Itoa(int(code))
 }
 
-func (f *FilterManager) dropReasonFields(reason error, dnsMsg *dns.Msg) []zap.Field {
-	return dropReasonFields(reason, dnsMsg, f.fullDNSLogging)
+func (f *filter) dropErrorFields(err error, dnsMsg *dns.Msg) []zap.Field {
+	return dropErrorFields(err, dnsMsg, f.fullDNSLogging)
 }
 
 func (f *filter) dropReasonFields(reason error, dnsMsg *dns.Msg) []zap.Field {
 	return dropReasonFields(reason, dnsMsg, f.fullDNSLogging)
+}
+
+func dropErrorFields(err error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
+	return append([]zap.Field{zap.Error(err)}, dnsFields(dnsMsg, fullDNSLogging)...)
 }
 
 func dropReasonFields(reason error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {

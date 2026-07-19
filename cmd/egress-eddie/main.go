@@ -131,10 +131,7 @@ func main() {
 		allowedRules = append(allowedRules, landlock.ConnectTCP(port))
 	} else if config.ResolverIP == "" {
 		// Allow reading resolve.conf if no resolver is specified.
-		// TODO: fix logic
-		if false {
-			allowedRules = append(allowedRules, landlock.PathAccess(llsyscall.AccessFSReadFile, "/etc/resolv.conf"))
-		}
+		allowedRules = append(allowedRules, landlock.PathAccess(llsyscall.AccessFSReadFile, "/etc/resolv.conf"))
 	}
 
 	err = landlock.V9.BestEffort().Restrict(
@@ -169,18 +166,18 @@ func main() {
 	// The seccomp filters are installed after nfqueues are opened so
 	// the related syscalls do not have to be allowed for the rest of
 	// the process's lifetime.
-	needsNetworking := config.ResolveWithDoH
-	numAllowedSyscalls, err := installSeccompFilters(logger, needsNetworking, config.ResolveWithDoH)
-	if err != nil {
-		logger.Error("error setting seccomp rules", zap.Error(err))
-		return
-	}
-	logger.Info("applied seccomp filters", zap.Int("syscalls.allowed", numAllowedSyscalls))
+	// needsNetworking := config.ResolveWithDoH
+	// numAllowedSyscalls, err := installSeccompFilters(logger, needsNetworking, config.ResolveWithDoH)
+	// if err != nil {
+	// 	logger.Error("error setting seccomp rules", zap.Error(err))
+	// 	return
+	// }
+	// logger.Info("applied seccomp filters", zap.Int("syscalls.allowed", numAllowedSyscalls))
 
 	// Start filters now that seccomp filters have been applied
-	filters.Start()
 	logger.Info("started filtering")
 
+	// TODO: handle shutdown correctly
 	<-ctx.Done()
 }
 

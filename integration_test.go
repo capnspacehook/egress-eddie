@@ -15,9 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/florianl/go-nfqueue/v2"
 	"github.com/matryer/is"
-	"go.uber.org/goleak"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/sys/unix"
@@ -44,11 +42,11 @@ func TestIntegrationFiltering(t *testing.T) {
 	requireRoot(t)
 
 	configStr := `
-dnsResponseQueue = 1
+tableName = "egress-eddie"
 
 [[filters]]
 name = "test"
-dnsQueue = 1000
+listenPort = 9001
 allowAnswersFor = "3s"
 allowedDomains = [
 	"google.com",
@@ -73,26 +71,24 @@ allowedTargets = [
 		configStr,
 		`
 table inet egress-eddie {
-	set v4 {
+	set test-v4 {
 		type ipv4_addr
 		flags timeout
 	}
 
-	set v6 {
+	set test-v6 {
 		type ipv6_addr
 		flags timeout
 	}
 
-	chain ingress {
-		type filter hook input priority 0; policy accept
-		udp sport 53 ct state established queue to 1
-	}
+	chain output {
+		type nat hook output priority -100; policy accept
 
-	chain egress {
-		type filter hook output priority 0; policy accept
-		udp dport 53 ct state new,established queue to 1000
-		tcp dport 443 ip daddr @v4 ct state new accept
-		tcp dport 443 ip6 daddr @v6 ct state new  accept
+		meta mark 0xee accept
+		udp dport 53 redirect to :9001
+
+		tcp dport 443 ip daddr @test-v4 ct state new accept
+		tcp dport 443 ip6 daddr @test-v6 ct state new accept
 		tcp dport 443 ct state new drop
 	}
 }`,
@@ -200,80 +196,51 @@ func TestIntegrationAllowAll(t *testing.T) {
 	requireRoot(t)
 
 	const configFilters = `
+tableName = "egress-eddie"
+
 [[filters]]
 name = "test"
-dnsQueue = 100
+listenPort = 9001
 allowAnswersFor = "1m"
 allowAllDomains = true`
+	const ruleset = `
+table inet egress-eddie {
+	set test-v4 {
+		type ipv4_addr
+		flags timeout
+	}
+
+	set test-v6 {
+		type ipv6_addr
+		flags timeout
+	}
+
+	chain output {
+		type nat hook output priority -100; policy accept
+
+		meta mark 0xee accept
+		udp dport 53 redirect to :9001
+
+		tcp dport 443 ip daddr @test-v4 ct state new accept
+		tcp dport 443 ip6 daddr @test-v6 ct state new accept
+		tcp dport 443 ct state new drop
+	}
+}`
 
 	tests := []struct {
 		name         string
 		globalConfig string
-		ruleset      string
 	}{
 		{
-			name: "udp",
-			globalConfig: `
-dnsResponseQueue = 1`,
-			ruleset: `
-table inet egress-eddie {
-	set v4 {
-		type ipv4_addr
-		flags timeout
-	}
-
-	set v6 {
-		type ipv6_addr
-		flags timeout
-	}
-
-	chain ingress {
-		type filter hook input priority 0; policy accept
-		udp sport 53 ct state established queue to 1
-	}
-
-	chain egress {
-		type filter hook output priority 0; policy accept
-		udp dport 53 ct state new,established queue to 100
-		tcp dport 80 ip daddr @v4 ct state new accept
-		tcp dport 80 ip6 daddr @v6 ct state new accept
-		tcp dport 80 ct state new drop
-	}
-}`,
+			name:         "udp",
+			globalConfig: "",
 		},
-
 		{
 			name: "doh",
 			globalConfig: `
-dnsResponseQueue = 1
 resolveWithDoH = true
 dohURL = "https://1.1.1.1"
 dohServerName = "one.one.one.one"`,
-			ruleset: `
-table inet egress-eddie {
-	set v4 {
-		type ipv4_addr
-		flags timeout
-	}
-
-	set v6 {
-		type ipv6_addr
-		flags timeout
-	}
-
-	chain ingress {
-		type filter hook input priority 0; policy accept
-		udp sport 53 ct state established queue to 1
-	}
-
-	chain egress {
-		type filter hook output priority 0; policy accept
-		udp dport 53 ct state new,established queue to 100
-		tcp dport 80 ip daddr @v4 ct state new accept
-		tcp dport 80 ip6 daddr @v6 ct state new accept
-		tcp dport 80 ct state new drop
-	}
-}`,
 		},
 	}
 
@@ -282,7 +249,7 @@ table inet egress-eddie {
 			initFilters(
 				t,
 				tt.globalConfig+configFilters,
-				tt.ruleset,
+				ruleset,
 			)
 			client4, client6 := getHTTPClients()
 
@@ -295,83 +262,6 @@ table inet egress-eddie {
 			is.True(reqFailed(err)) // request to IP not from DNS response should fail
 		})
 	}
-}
-
-func TestIntegrationFiltersStart(t *testing.T) {
-	requireRoot(t)
-
-	configBytes := []byte(`
-dnsResponseQueue = 10
-
-[[filters]]
-name = "test"
-dnsQueue = 1010
-trafficQueue = 1011
-allowAnswersFor = "1s"
-allowedDomains = [
-	"test.org"
-]`)
-
-	is := is.New(t)
-
-	config, err := parseConfigBytes(configBytes)
-	is.NoErr(err)
-
-	config.enforcerCreator = newMockEnforcer
-
-	t.Run("filters waiting", func(t *testing.T) {
-		is := is.New(t)
-
-		initMockEnforcers()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		f, err := CreateFilters(ctx, zap.NewNop(), config, false, false)
-		is.NoErr(err)
-		t.Cleanup(func() {
-			cancel()
-			f.Stop()
-		})
-
-		finishedAt := make(chan time.Time)
-
-		go func() {
-			mockEnforcers[config.DNSResponseQueue].hook(nfqueue.Attribute{})
-			t.Log("finished DNS reply queue")
-			finishedAt <- time.Now()
-		}()
-		testFilter := config.Filters[0]
-		go func() {
-			mockEnforcers[testFilter.DNSQueue].hook(nfqueue.Attribute{})
-			t.Log("finished DNS request queue")
-			finishedAt <- time.Now()
-		}()
-
-		time.Sleep(time.Second)
-		startedAt := time.Now()
-		f.Start()
-		t.Log("starting filters")
-
-		for range 2 {
-			t := <-finishedAt
-			is.True(t.After(startedAt)) // packet handling should have finished after filters were started
-		}
-	})
-
-	t.Run("stopping without starting", func(t *testing.T) {
-		is := is.New(t)
-
-		// test that goroutines are cleanly shutdown
-		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
-
-		// use real nfqueues
-		config.enforcerCreator = nil
-		ctx, cancel := context.WithCancel(context.Background())
-		f, err := CreateFilters(ctx, zap.NewNop(), config, false, false)
-		is.NoErr(err)
-
-		cancel()
-		f.Stop()
-	})
 }
 
 func initFilters(t *testing.T, configStr, ruleset string) {
@@ -480,7 +370,6 @@ func initStandardFilters(t *testing.T, configStr, ruleset string) {
 	if err != nil {
 		t.Fatalf("starting filters: %v", err)
 	}
-	filters.Start()
 
 	t.Cleanup(func() {
 		cancel()
