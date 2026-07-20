@@ -133,6 +133,10 @@ func main() {
 		// Allow connecting to a DNS resolver over TCP.
 		allowedRules = append(allowedRules, landlock.ConnectTCP(53))
 	}
+	// Allow the TCP DNS servers to bind their listen ports.
+	for _, filter := range config.Filters {
+		allowedRules = append(allowedRules, landlock.BindTCP(filter.ListenPort))
+	}
 	if config.ResolverIP == "" {
 		// Allow reading resolve.conf if no resolver is specified.
 		allowedRules = append(allowedRules, landlock.PathAccess(llsyscall.AccessFSReadFile, "/etc/resolv.conf"))
@@ -150,6 +154,17 @@ func main() {
 		logger.Info("applied landlock rules")
 	}
 
+	// Install seccomp filters to severely limit what egress-eddie is
+	// allowed to do. The landlock rules plus the seccomp filters
+	// should make it extremely difficult for an attacker to do
+	// anything of value from the context of an egress-eddie process.
+	numAllowedSyscalls, err := installSeccompFilters()
+	if err != nil {
+		logger.Error("error setting seccomp rules", zap.Error(err))
+		return
+	}
+	logger.Info("applied seccomp filters", zap.Int("syscalls.allowed", numAllowedSyscalls))
+
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -157,21 +172,6 @@ func main() {
 	if err != nil {
 		logger.Fatal("starting filters", zap.Error(err))
 	}
-
-	// Install seccomp filters to severely limit what egress-eddie is
-	// allowed to do. The landlock rules plus the seccomp filters
-	// should make it extremely difficult for an attacker to do
-	// anything of value from the context of an egress-eddie process.
-	// The seccomp filters are installed after nfqueues are opened so
-	// the related syscalls do not have to be allowed for the rest of
-	// the process's lifetime.
-	// needsNetworking := config.ResolveWithDoH
-	// numAllowedSyscalls, err := installSeccompFilters(logger, needsNetworking, config.ResolveWithDoH)
-	// if err != nil {
-	// 	logger.Error("error setting seccomp rules", zap.Error(err))
-	// 	return
-	// }
-	// logger.Info("applied seccomp filters", zap.Int("syscalls.allowed", numAllowedSyscalls))
 }
 
 func buildLogger(logPath string, debugLogs, validateConfig bool) *zap.Logger {

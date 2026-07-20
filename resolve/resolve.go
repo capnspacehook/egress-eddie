@@ -214,7 +214,7 @@ func NewDoHSender(resolverURL, serverName string) (DNSSender, error) {
 		Transport: &http.Transport{
 			// ensure the IP is dialed directly
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return dialer.DialTCP(ctx, "tcp", netip.AddrPort{}, addr)
+				return dialer.DialContext(ctx, "tcp", addr.String())
 			},
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,
