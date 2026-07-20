@@ -345,12 +345,12 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
 
 	isUDP := dnsutil.Network(w) == "udp"
-	ri, err := f.validateDNSRequest(req, isUDP)
+	ri, err := f.validateRequest(req, isUDP)
 	if err != nil {
 		return false, err
 	}
 
-	if err := prepareRequest(req, isUDP); err != nil {
+	if err := prepareForwardRequest(req, isUDP); err != nil {
 		return true, fmt.Errorf("preparing request: %w", err)
 	}
 	sender := f.tcpSender
@@ -359,13 +359,12 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	}
 
 	logger.Debug("forwarding request", dnsFields(req, f.fullDNSLogging)...)
-
 	resp, err := sender.SendRequest(ctx, req)
 	if err != nil {
 		return true, fmt.Errorf("forwarding request: %w", err)
 	}
 
-	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateDNSResponse(ri, resp)
+	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateResponse(ri, resp)
 	if err != nil {
 		return false, err
 	}
@@ -373,33 +372,14 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 		return true, err
 	}
 
-	if isUDP {
-		// restore the original ID and name so details in the logs are
-		// accurate to the original request
-		req.ID = ri.OriginalID
-		req.Question[0].Header().Name = ri.OriginalName
-		// restore the ID and name originally in the request so clients
-		// can match the request to the response correctly
-		resp.ID = ri.OriginalID
-		resp.Question[0].Header().Name = ri.OriginalName
+	truncated, err := prepareRequestResponse(ri, req, resp, isUDP)
+	if err != nil {
+		return true, fmt.Errorf("preparing response: %w", err)
 	}
-	logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
-
-	if err := resp.Pack(); err != nil {
-		return true, fmt.Errorf("encoding response: %w", err)
-	}
-	if isUDP {
-		// truncate the response if needed; this shouldn't happen when we're
-		// serving DNS over UDP as the resolver should handle truncation
-		// correctly, but always check just in case
-		maxSize := cmp.Or(req.UDPSize, dns.MinMsgSize)
-		if len(resp.Data) > int(maxSize) {
-			dnsutil.Truncate(resp)
-			if err := resp.Pack(); err != nil {
-				return true, fmt.Errorf("encoding response: %w", err)
-			}
-			logger.Info("truncated response", dnsFields(resp, f.fullDNSLogging)...)
-		}
+	if truncated {
+		logger.Info("sending truncated response", dnsFields(resp, f.fullDNSLogging)...)
+	} else {
+		logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
 	}
 
 	if _, err := io.Copy(w, resp); err != nil {
@@ -409,7 +389,7 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	return false, nil
 }
 
-func (f *filter) validateDNSRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.RequestInfo, error) {
+func (f *filter) validateRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.RequestInfo, error) {
 	if len(dnsMsg.Question) == 0 {
 		// drop DNS requests with no questions; this probably
 		// doesn't happen in practice but doesn't hurt to
@@ -441,7 +421,7 @@ func (f *filter) validateDNSRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.R
 
 	// use the original name as it will likely be lowercased already
 	// meaning less work for the validator
-	ok, err := f.validateDNSName(ri.Type, ri.OriginalName)
+	ok, err := f.validateName(ri.Type, ri.OriginalName)
 	if err != nil {
 		return types.RequestInfo{}, fmt.Errorf("validating domain name %q in question: %w", ri.OriginalName, err)
 	}
@@ -452,7 +432,7 @@ func (f *filter) validateDNSRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.R
 	return ri, nil
 }
 
-func prepareRequest(req *dns.Msg, udp bool) error {
+func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	// set the DNSSEC flag to false so DNSSEC records won't be sent in
 	// a response which we will reject
 	req.Security = false
@@ -474,9 +454,9 @@ func prepareRequest(req *dns.Msg, udp bool) error {
 	return nil
 }
 
-func (f *filter) validateDNSResponse(req types.RequestInfo, resp *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {
+func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {
 	// confirm that the request and response ID and question matches
-	if err := f.compareDNSReqResp(req, resp); err != nil {
+	if err := f.compareReqResp(reqInfo, resp); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -487,7 +467,7 @@ func (f *filter) validateDNSResponse(req types.RequestInfo, resp *dns.Msg) ([]ne
 
 	// validate all DNS answer owner names before adding any
 	// IPs or domains any allowed lists
-	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateDNSAnswers(resp)
+	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateAnswers(reqInfo, resp)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -495,8 +475,8 @@ func (f *filter) validateDNSResponse(req types.RequestInfo, resp *dns.Msg) ([]ne
 	return ipv4ToAllow, ipv6ToAllow, allowedTargets, nil
 }
 
-func (f *filter) compareDNSReqResp(req types.RequestInfo, resp *dns.Msg) error {
-	if req.ID != resp.ID {
+func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg) error {
+	if reqInfo.ID != resp.ID {
 		return errors.New("request and response IDs do not match")
 	}
 	if len(resp.Question) == 0 {
@@ -516,34 +496,33 @@ func (f *filter) compareDNSReqResp(req types.RequestInfo, resp *dns.Msg) error {
 	}
 	qType := dns.RRToType(respQ)
 
-	if req.Type != qType {
-		return errors.New("request and response question types do not match")
-	} else if req.Opcode != resp.Opcode {
-		return errors.New("request and response question opcodes do not match")
-	} else if req.Class != respQHdr.Class {
-		return errors.New("request and response question classes do not match")
-	} else if req.Name != respQHdr.Name {
-		return errors.New("request and response question names do not match")
+	if reqInfo.Type != qType {
+		return fmt.Errorf("request and response question types do not match: %s != %s", rrTypeToString(reqInfo.Type), rrTypeToString(qType))
+	} else if reqInfo.Opcode != resp.Opcode {
+		return fmt.Errorf("request and response question opcodes do not match: %s != %s", opcodeToString(reqInfo.Opcode), opcodeToString(resp.Opcode))
+	} else if reqInfo.Class != respQHdr.Class {
+		return fmt.Errorf("request and response question classes do not match: %s != %s", classToString(reqInfo.Class), classToString(respQHdr.Class))
+	} else if reqInfo.Name != respQHdr.Name {
+		return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
 	}
 
 	return nil
 }
 
-func (f *filter) validateDNSAnswers(dnsMsg *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {
+func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {
 	var ipv4ToAllow []netip.Addr
 	var ipv6ToAllow []netip.Addr
 	var allowedTargets []string
 
-	for _, a := range dnsMsg.Answer {
+	for _, a := range resp.Answer {
 		h := a.Header()
 		if h == nil {
 			return nil, nil, nil, errors.New("answer header is nil")
 		}
 
-		if h.Class != dns.ClassINET {
-			return nil, nil, nil, fmt.Errorf("answer RR class %s is not INET", classToString(h.Class))
+		if h.Class != reqInfo.Class {
+			return nil, nil, nil, fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqInfo.Class))
 		}
-
 		rrType := dns.RRToType(a)
 		if !slices.Contains(allowedRRTypes, rrType) {
 			return nil, nil, nil, fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(rrType))
@@ -552,7 +531,7 @@ func (f *filter) validateDNSAnswers(dnsMsg *dns.Msg) ([]netip.Addr, []netip.Addr
 		// if the owner name is a target from a previous allowed RR it's
 		// safe to allow it
 		if !slices.Contains(allowedTargets, prepareDomainName(h.Name)) {
-			ok, err := f.validateDNSName(rrType, h.Name)
+			ok, err := f.validateName(rrType, h.Name)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(rrType), err)
 			}
@@ -617,7 +596,7 @@ func (f *filter) validateDNSAnswers(dnsMsg *dns.Msg) ([]netip.Addr, []netip.Addr
 	return ipv4ToAllow, ipv6ToAllow, allowedTargets, nil
 }
 
-func (f *filter) validateDNSName(qtype uint16, name string) (bool, error) {
+func (f *filter) validateName(qtype uint16, name string) (bool, error) {
 	// strip prefix labels from appropriate question types, ex a domain
 	// for a SRV record might begin with '_https._tcp'
 	var strippedName string
@@ -754,4 +733,84 @@ func (f *filter) addAllowedTargets(allowedTargets []string, ttl time.Duration) {
 	for _, target := range allowedTargets {
 		f.allowedTargets.Add(target, ttl)
 	}
+}
+
+func prepareRequestResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) (bool, error) {
+	stripResponse(reqInfo, resp)
+
+	var truncated bool
+	if isUDP {
+		// restore the original ID and name so details in the logs are
+		// accurate to the original request
+		req.ID = reqInfo.OriginalID
+		req.Question[0].Header().Name = reqInfo.OriginalName
+
+		// restore the ID and name originally in the request so clients
+		// can match the request to the response correctly
+		resp.ID = reqInfo.OriginalID
+		resp.Question[0].Header().Name = reqInfo.OriginalName
+
+		if err := resp.Pack(); err != nil {
+			return false, fmt.Errorf("encoding response: %w", err)
+		}
+
+		// truncate the response if needed; this shouldn't happen when we're
+		// serving DNS over UDP as the resolver should handle truncation
+		// correctly, but always check just in case
+		maxSize := cmp.Or(req.UDPSize, dns.MinMsgSize)
+		if len(resp.Data) > int(maxSize) {
+			dnsutil.Truncate(resp)
+			if err := resp.Pack(); err != nil {
+				return false, fmt.Errorf("encoding response: %w", err)
+			}
+			truncated = true
+		}
+	} else {
+		if err := resp.Pack(); err != nil {
+			return false, fmt.Errorf("encoding response: %w", err)
+		}
+	}
+
+	return truncated, nil
+}
+
+// TODO: clamp SOA header TTL and MinTTL based on config
+func stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
+	// strip additional records, they aren't required and could be used
+	// as a covert channel
+	resp.Extra = resp.Extra[:0]
+
+	if resp.Rcode == dns.RcodeSuccess {
+		// if the response is successful no authority records are
+		// required so strip it as well
+		resp.Ns = resp.Ns[:0]
+		return
+	}
+	if len(resp.Ns) == 0 {
+		return
+	}
+
+	qname := resp.Question[0].Header().Name
+	strippedNS := make([]dns.RR, 0, len(resp.Ns))
+	for _, rr := range resp.Ns {
+		// skip any non-SOA records, SOA records that have a different
+		// class than the request, and SOA records that aren't an
+		// ancestor of the request's question name
+		soa, ok := rr.(*dns.SOA)
+		if !ok || soa.Hdr.Class != reqInfo.Class || !dnsutil.IsBelow(soa.Hdr.Name, qname) {
+			continue
+		}
+
+		// zero out the SOA fields that should not be required for
+		// normal usage; they can be used as a covert channel as well=
+		soa.Ns = "."
+		soa.Mbox = "."
+		soa.Serial = 0
+		soa.Refresh = 0
+		soa.Retry = 0
+		soa.Expire = 0
+
+		strippedNS = append(strippedNS, rr)
+	}
+	resp.Ns = slices.Clip(strippedNS)
 }
