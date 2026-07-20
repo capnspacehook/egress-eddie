@@ -61,6 +61,7 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (
 	}
 	// clear the ID so semantically equivalent requests are grouped
 	// together
+	ri.OriginalID = 0
 	ri.ID = 0
 
 	respMsg, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {

@@ -100,57 +100,6 @@ func (t *TimedCache[K, V]) expire(key K) {
 	delete(t.cache, key)
 }
 
-// Upsert adds a key to the cache with a ttl if it doesn't exist.
-// If key does exist, f is called with the existing value. The value at
-// key is updated to be the result of f and the ttl is updated if f
-// returns true. True is returned if an entry was created.
-func (t *TimedCache[K, V]) Upsert(key K, value V, ttl time.Duration, f func(existing V) (_ V, wantTTLUpdate bool)) bool {
-	t.mtx.Lock()
-	defer t.mtx.Unlock()
-
-	ct, ok := t.cache[key]
-	if !ok {
-		t.create(key, value, ttl)
-		return true
-	}
-
-	v, wantTTLUpdate := f(ct.value)
-	t.logger.Debug("upserting value", zap.Any("key", key))
-	ct.value = v
-
-	if wantTTLUpdate {
-		t.updateDeadline(ct, key, ttl)
-	}
-
-	return false
-}
-
-// UpdateFunc calls f with the existing value associated with the key
-// if it exists; the value that f returns will replace the existing
-// value. Unlike [Add], [AddValue], and [Upsert], the ttl of an existing
-// entry will never be updated. If f returns true the entry will be
-// removed if it exists. True is returned if the entry existed.
-func (t *TimedCache[K, V]) UpdateFunc(key K, f func(existing V) (_ V, wantRemove bool)) bool {
-	t.mtx.Lock()
-	defer t.mtx.Unlock()
-
-	ct, exists := t.cache[key]
-	if !exists {
-		return false
-	}
-
-	v, wantRemove := f(ct.value)
-	if wantRemove {
-		t.remove(ct, key)
-		return true
-	}
-
-	t.logger.Debug("updating value", zap.Any("key", key))
-	ct.value = v
-
-	return true
-}
-
 func (t *TimedCache[K, V]) Exists(key K) bool {
 	t.mtx.RLock()
 	defer t.mtx.RUnlock()
