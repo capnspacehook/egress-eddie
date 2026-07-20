@@ -36,10 +36,29 @@ func dnsFields(dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
 		if dnsMsg.RecursionAvailable {
 			flags = append(flags, "ra")
 		}
+		if dnsMsg.Zero {
+			flags = append(flags, "z")
+		}
+		if dnsMsg.AuthenticatedData {
+			flags = append(flags, "ad")
+		}
+		if dnsMsg.CheckingDisabled {
+			flags = append(flags, "cd")
+		}
+		if dnsMsg.Security {
+			flags = append(flags, "do")
+		}
+		if dnsMsg.CompactAnswers {
+			flags = append(flags, "co")
+		}
+		if dnsMsg.Delegation {
+			flags = append(flags, "de")
+		}
+
 		fields = append(fields, zap.Strings("flags", flags))
 
 		if dnsMsg.Response {
-			fields = append(fields, zap.Uint16("resp-code", dnsMsg.Rcode))
+			fields = append(fields, zap.String("resp-code", rcodeToString(dnsMsg.Rcode)))
 		}
 	}
 

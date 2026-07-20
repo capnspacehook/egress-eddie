@@ -13,6 +13,7 @@ var (
 	lowerOpcodeStrings   map[uint8]string
 	lowerClassStrings    map[uint16]string
 	lowerTypeStrings     map[uint16]string
+	lowerRCodeStrings    map[uint16]string
 	lowerEDNSCodeStrings map[uint16]string
 )
 
@@ -28,6 +29,10 @@ func init() {
 	lowerTypeStrings = make(map[uint16]string, len(dns.TypeToString))
 	for k, v := range dns.TypeToString {
 		lowerTypeStrings[k] = strings.ToLower(v)
+	}
+	lowerRCodeStrings = make(map[uint16]string, len(dns.RcodeToString))
+	for k, v := range dns.RcodeToString {
+		lowerRCodeStrings[k] = strings.ToLower(v)
 	}
 	lowerEDNSCodeStrings = make(map[uint16]string, len(dns.CodeToString))
 	for k, v := range dns.CodeToString {
@@ -105,6 +110,14 @@ func rrTypeToString(rrType uint16) string {
 		return typeName
 	}
 	return "type" + strconv.Itoa(int(rrType))
+}
+
+func rcodeToString(qRcode uint16) string {
+	rcodeName, ok := lowerRCodeStrings[qRcode]
+	if ok {
+		return rcodeName
+	}
+	return "rcode" + strconv.Itoa(int(qRcode))
 }
 
 func ednsCodeToString(code uint16) string {
