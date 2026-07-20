@@ -482,6 +482,7 @@ func (r dnsRecord) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	}
 
 	enc.AddString("type", rrTypeToString(dns.RRToType(r.RR)))
+	enc.AddUint32("ttl", h.TTL)
 
 	return nil
 }
