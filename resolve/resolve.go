@@ -86,15 +86,25 @@ func (s *singleFlightSender) TransportType() string {
 	return s.sender.TransportType()
 }
 
-type udpSender struct {
+type standardSender struct {
 	resolverAddrs []string
 
-	client *dns.Client
+	network string
+	client  *dns.Client
 }
 
 func NewUDPSender(resolverHost string) (DNSSender, error) {
-	ur := udpSender{
-		client: dns.NewClient(),
+	return newStandardSender(resolverHost, "udp")
+}
+
+func NewTCPSender(resolverHost string) (DNSSender, error) {
+	return newStandardSender(resolverHost, "tcp")
+}
+
+func newStandardSender(resolverHost string, network string) (DNSSender, error) {
+	ur := standardSender{
+		network: network,
+		client:  dns.NewClient(),
 	}
 	ur.client.Dialer = &net.Dialer{
 		// matches miekg/dns's default transport settings
@@ -137,35 +147,25 @@ func NewUDPSender(resolverHost string) (DNSSender, error) {
 	return &ur, nil
 }
 
-func (u *udpSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
-	for _, addr := range u.resolverAddrs {
+func (s *standardSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
+	for _, addr := range s.resolverAddrs {
 		for range numRetries {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 
-			dnsResp, _, err = u.client.Exchange(ctx, dnsReq, "udp", addr)
-			if err != nil {
-				continue
-			}
-
-			if dnsResp.Truncated {
-				// if the response was truncated, we need to retry over TCP
-				dnsReq.UDPSize = 0
-				dnsResp, _, err = u.client.Exchange(ctx, dnsReq, "tcp", addr)
-				if err == nil {
-					return dnsResp, nil
-				}
-				return dnsResp, nil
+			dnsResp, _, err = s.client.Exchange(ctx, dnsReq, s.network, addr)
+			if err == nil {
+				return
 			}
 		}
 	}
 
-	return
+	return nil, err
 }
 
-func (u *udpSender) TransportType() string {
-	return "udp"
+func (s *standardSender) TransportType() string {
+	return s.network
 }
 
 type dohSender struct {

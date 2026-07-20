@@ -27,6 +27,8 @@ func NewRequestInfo(req *dns.Msg, randomize bool) (RequestInfo, error) {
 		return RequestInfo{}, errors.New("question header is nil")
 	}
 
+	// randomize the ID and question name if requested, this will help
+	// detect blind spoofing attempts over UDP
 	originalID := req.ID
 	originalName := h.Name
 	if randomize {

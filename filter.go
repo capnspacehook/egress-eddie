@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"codeberg.org/miekg/dns/pkg/pool"
 	"github.com/google/nftables"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/capnspacehook/egress-eddie/resolve"
 	"github.com/capnspacehook/egress-eddie/timedcache"
@@ -38,91 +38,98 @@ var allowedRRTypes = []uint16{
 	dns.TypeMX,
 }
 
-type FilterManager struct {
-	started bool
+type dnsServer struct {
+	filter filter
 
-	logger *zap.Logger
-
-	filters []*filter
+	udpSrv *dns.Server
+	tcpSrv *dns.Server
 }
 
 type filter struct {
-	started    bool
-	serveError chan error
-	wg         sync.WaitGroup
-
 	opts *FilterOptions
 
 	permissiveMode bool
 	fullDNSLogging bool
 	logger         *zap.Logger
 
-	table   *nftables.Table
 	ipv4Set *nftables.Set
 	ipv6Set *nftables.Set
 
-	udpSrv         *dns.Server
-	tcpSrv         *dns.Server
+	udpSender      resolve.DNSSender
+	tcpSender      resolve.DNSSender
 	addrChecker    *ssrf.Guardian
-	sender         resolve.DNSSender
 	allowedTargets *timedcache.TimedCache[string, struct{}]
 }
 
-// CreateFilters creates packet filters. The returned FilterManager can
-// be used to start or stop packet filtering.
-func CreateFilters(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) (*FilterManager, error) {
+func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
 	nft, err := nftables.New()
 	if err != nil {
-		return nil, fmt.Errorf("creating nftables connection: %w", err)
+		return fmt.Errorf("creating nftables connection: %w", err)
 	}
 	table, err := nft.ListTableOfFamily(config.TableName, nftables.TableFamilyINet)
 	if err != nil {
-		return nil, fmt.Errorf("finding nftables inet table %q: %w", config.TableName, err)
+		return fmt.Errorf("finding nftables inet table %q: %w", config.TableName, err)
 	}
 
-	f := FilterManager{
-		logger:  logger,
-		filters: make([]*filter, len(config.Filters)),
-	}
-
-	dnsSender := config.sender
+	udpSender := config.sender
+	tcpSender := config.sender
 	if config.ResolveWithDoH {
-		if dnsSender == nil {
-			var err error
-			dnsSender, err = resolve.NewDoHSender(config.DoHURL, config.DoHServerName)
+		if config.sender == nil {
+			dohSender, err := resolve.NewDoHSender(config.DoHURL, config.DoHServerName)
 			if err != nil {
-				return nil, err
+				return err
 			}
+			udpSender = dohSender
+			tcpSender = dohSender
 		}
-	} else if dnsSender == nil {
+	} else if config.sender == nil {
+		// TODO: deduplicate init logic
 		var err error
-		dnsSender, err = resolve.NewUDPSender(config.ResolverIP)
+		udpSender, err = resolve.NewUDPSender(config.ResolverIP)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		tcpSender, err = resolve.NewTCPSender(config.ResolverIP)
+		if err != nil {
+			return err
 		}
 	}
 
-	for i, opts := range config.Filters {
-		filter, err := createFilter(logger, &opts, table, permissiveMode, fullDNSLogging, dnsSender)
+	servers := make([]*dnsServer, 0, len(config.Filters))
+	for _, opts := range config.Filters {
+		srv, err := createServer(logger, &opts, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
 		if err != nil {
-			// TODO: stop other filters here
-			return nil, err
+			return err
 		}
+		servers = append(servers, srv)
+	}
+	defer func() {
+		for _, srv := range servers {
+			srv.close()
+		}
+	}()
 
-		f.filters[i] = filter
+	group, ctx := errgroup.WithContext(ctx)
+	for _, srv := range servers {
+		udpLogger := srv.filter.logger.With(zap.String("proto", "udp"))
+		group.Go(func() error {
+			return serve(ctx, udpLogger, srv.udpSrv)
+		})
+		tcpLogger := srv.filter.logger.With(zap.String("proto", "tcp"))
+		group.Go(func() error {
+			return serve(ctx, tcpLogger, srv.tcpSrv)
+		})
 	}
 
-	return &f, nil
+	logger.Info("started filtering")
+	// any errors will be logged by the server goroutines so we don't
+	// need to return them to the caller who will also log them
+	_ = group.Wait()
+
+	return nil
 }
 
-// Stop stops packet filtering and cleans up owned resources.
-func (f *FilterManager) Stop() {
-	for i := range f.filters {
-		f.filters[i].close()
-	}
-}
-
-func createFilter(logger *zap.Logger, opts *FilterOptions, table *nftables.Table, permissiveMode, fullDNSLogging bool, sender resolve.DNSSender) (*filter, error) {
+func createServer(logger *zap.Logger, opts *FilterOptions, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*dnsServer, error) {
 	v4Set, err := findOrCreateSet(table, opts.Name, false)
 	if err != nil {
 		return nil, err
@@ -133,17 +140,15 @@ func createFilter(logger *zap.Logger, opts *FilterOptions, table *nftables.Table
 	}
 
 	filterLogger := logger.With(zap.String("filter.name", opts.Name))
-
 	f := filter{
 		opts:           opts,
 		permissiveMode: permissiveMode,
 		fullDNSLogging: fullDNSLogging,
-		serveError:     make(chan error, 2),
 		logger:         filterLogger,
-		table:          table,
 		ipv4Set:        v4Set,
 		ipv6Set:        v6Set,
-		sender:         sender,
+		udpSender:      udpSender,
+		tcpSender:      tcpSender,
 		allowedTargets: timedcache.New[string, struct{}](filterLogger),
 	}
 
@@ -174,20 +179,56 @@ func createFilter(logger *zap.Logger, opts *FilterOptions, table *nftables.Table
 		ssrf.WithDeniedV6Prefixes(disallowedIPv6Prefixes...),
 	)
 
-	f.udpSrv = f.newServer(opts.ListenPort)
-	f.udpSrv.Net = "udp"
-	f.wg.Go(func() {
-		err := f.udpSrv.ListenAndServe()
-		f.serveError <- err
-	})
-	f.tcpSrv = f.newServer(opts.ListenPort)
-	f.tcpSrv.Net = "tcp"
-	f.wg.Go(func() {
-		err := f.tcpSrv.ListenAndServe()
-		f.serveError <- err
-	})
+	srv := dnsServer{
+		filter: f,
+	}
 
-	return &f, nil
+	srv.udpSrv = f.newServer(opts.ListenPort)
+	srv.udpSrv.Net = "udp"
+
+	srv.tcpSrv = f.newServer(opts.ListenPort)
+	srv.tcpSrv.Net = "tcp"
+
+	return &srv, nil
+}
+
+func (d *dnsServer) close() {
+	d.filter.allowedTargets.Stop()
+}
+
+func serve(ctx context.Context, logger *zap.Logger, srv *dns.Server) error {
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func(_ context.Context) { close(started) }
+
+	serveErrorC := make(chan error, 1)
+	go func() {
+		err := srv.ListenAndServe()
+		if err != nil {
+			logger.Error("serving", zap.Error(err))
+		}
+		serveErrorC <- err
+	}()
+
+	select {
+	case err := <-serveErrorC:
+		return err
+	case <-started:
+	}
+
+	select {
+	case err := <-serveErrorC:
+		return err
+	case <-ctx.Done():
+	}
+
+	// give a small window to finish handling in-flight requests
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	logger.Info("shutting down")
+	srv.Shutdown(ctx)
+
+	return <-serveErrorC
 }
 
 func findOrCreateSet(table *nftables.Table, filterName string, ipv6 bool) (*nftables.Set, error) {
@@ -206,6 +247,7 @@ func findOrCreateSet(table *nftables.Table, filterName string, ipv6 bool) (*nfta
 		keyType = nftables.TypeIPAddr
 	}
 
+	var needCreate bool
 	set, err := nft.GetSetByName(table, setName)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -218,9 +260,24 @@ func findOrCreateSet(table *nftables.Table, filterName string, ipv6 bool) (*nfta
 			if err := nft.AddSet(set, []nftables.SetElement{}); err != nil {
 				return nil, fmt.Errorf("creating set %q: %w", setName, err)
 			}
+			needCreate = true
 		} else {
-			return nil, fmt.Errorf("getting set %q: %#v", setName, err)
+			return nil, fmt.Errorf("getting set %q: %w", setName, err)
 		}
+	}
+
+	if !needCreate {
+		if !set.HasTimeout {
+			return nil, fmt.Errorf("set %q has no timeout", setName)
+		}
+		if set.KeyType != keyType {
+			return nil, fmt.Errorf("set %q has wrong key type", setName)
+		}
+		if set.IsMap {
+			return nil, fmt.Errorf("set %q is a map", setName)
+		}
+
+		return set, nil
 	}
 
 	if err := nft.Flush(); err != nil {
@@ -243,7 +300,7 @@ func (f *filter) newServer(listenPort uint16) *dns.Server {
 	return srv
 }
 
-func (f *filter) handleInvalidMsg(msg *dns.Msg, err error) {
+func (f *filter) handleInvalidMsg(req *dns.Msg, err error) {
 	f.logger.Warn("invalid DNS message", zap.Error(err))
 }
 
@@ -252,6 +309,7 @@ func (f *filter) handleMsgAccept(m *dns.Msg) dns.MsgAcceptAction {
 }
 
 // TODO: send SRVFAIL, REFUSED etc
+// TODO: handle permissive mode
 func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
 	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
 	if err != nil {
@@ -286,16 +344,23 @@ func netAddrToAddrPort(addr net.Addr) (netip.AddrPort, error) {
 func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) (bool, error) {
 	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
 
-	udpClient := f.sender.TransportType() == "udp"
-	ri, err := f.validateDNSRequest(req, udpClient)
+	isUDP := dnsutil.Network(w) == "udp"
+	ri, err := f.validateDNSRequest(req, isUDP)
 	if err != nil {
 		return false, err
 	}
-	prepareRequest(req)
+
+	if err := prepareRequest(req, isUDP); err != nil {
+		return true, fmt.Errorf("preparing request: %w", err)
+	}
+	sender := f.tcpSender
+	if isUDP {
+		sender = f.udpSender
+	}
 
 	logger.Debug("forwarding request", dnsFields(req, f.fullDNSLogging)...)
 
-	resp, err := f.sender.SendRequest(ctx, req)
+	resp, err := sender.SendRequest(ctx, req)
 	if err != nil {
 		return true, fmt.Errorf("forwarding request: %w", err)
 	}
@@ -308,7 +373,7 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 		return true, err
 	}
 
-	if udpClient {
+	if isUDP {
 		// restore the original ID and name so details in the logs are
 		// accurate to the original request
 		req.ID = ri.OriginalID
@@ -323,13 +388,18 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	if err := resp.Pack(); err != nil {
 		return true, fmt.Errorf("encoding response: %w", err)
 	}
-	maxSize := cmp.Or(req.UDPSize, dns.MinMsgSize)
-	if len(resp.Data) > int(maxSize) {
-		dnsutil.Truncate(resp)
-		if err := resp.Pack(); err != nil {
-			return true, fmt.Errorf("encoding response: %w", err)
+	if isUDP {
+		// truncate the response if needed; this shouldn't happen when we're
+		// serving DNS over UDP as the resolver should handle truncation
+		// correctly, but always check just in case
+		maxSize := cmp.Or(req.UDPSize, dns.MinMsgSize)
+		if len(resp.Data) > int(maxSize) {
+			dnsutil.Truncate(resp)
+			if err := resp.Pack(); err != nil {
+				return true, fmt.Errorf("encoding response: %w", err)
+			}
+			logger.Info("truncated response", dnsFields(resp, f.fullDNSLogging)...)
 		}
-		logger.Info("truncated response", dnsFields(resp, f.fullDNSLogging)...)
 	}
 
 	if _, err := io.Copy(w, resp); err != nil {
@@ -337,21 +407,6 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	}
 
 	return false, nil
-}
-
-func (f *filter) close() {
-	f.udpSrv.Shutdown(context.TODO())
-	f.tcpSrv.Shutdown(context.TODO())
-	f.wg.Wait()
-	close(f.serveError)
-
-	for err := range f.serveError {
-		if err != nil {
-			f.logger.Error("serving requests", zap.Error(err))
-		}
-	}
-
-	f.allowedTargets.Stop()
 }
 
 func (f *filter) validateDNSRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.RequestInfo, error) {
@@ -397,7 +452,7 @@ func (f *filter) validateDNSRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.R
 	return ri, nil
 }
 
-func prepareRequest(req *dns.Msg) {
+func prepareRequest(req *dns.Msg, udp bool) error {
 	// set the DNSSEC flag to false so DNSSEC records won't be sent in
 	// a response which we will reject
 	req.Security = false
@@ -405,6 +460,18 @@ func prepareRequest(req *dns.Msg) {
 	// through to the server as they could be used to leak information
 	// and they don't need to be passed through
 	req.Pseudo = req.Pseudo[:0]
+	if udp {
+		// Clamp the message size ceiling to a reasonable value
+		req.UDPSize = min(req.UDPSize, dns.DefaultMsgSize)
+	} else {
+		req.UDPSize = 0
+	}
+
+	if err := req.Pack(); err != nil {
+		return fmt.Errorf("packing request: %w", err)
+	}
+
+	return nil
 }
 
 func (f *filter) validateDNSResponse(req types.RequestInfo, resp *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {

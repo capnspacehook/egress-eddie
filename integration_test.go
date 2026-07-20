@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -365,17 +366,23 @@ func initStandardFilters(t *testing.T, configStr, ruleset string) {
 		t.Fatalf("creating logger: %v", err)
 	}
 
+	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(context.Background())
-	filters, err := CreateFilters(ctx, logger, config, false, true)
-	if err != nil {
-		t.Fatalf("starting filters: %v", err)
-	}
+
+	wg.Go(func() {
+		err = ListenAndFilter(ctx, logger, config, false, true)
+		if err != nil {
+			t.Fatalf("starting filters: %v", err)
+		}
+	})
 
 	t.Cleanup(func() {
 		cancel()
-		filters.Stop()
+		wg.Wait()
 		nftCmd(t, "flush ruleset")
 	})
+
+	time.Sleep(time.Second)
 }
 
 func nftCmd(t *testing.T, ruleset string) {

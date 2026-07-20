@@ -12,6 +12,7 @@ require (
 	github.com/gopacket/gopacket v1.6.1
 	github.com/landlock-lsm/go-landlock v0.9.0
 	go.uber.org/zap v1.27.1
+	golang.org/x/sync v0.20.0
 	golang.org/x/sys v0.46.0
 	gvisor.dev/gvisor v0.0.0-20260624000029-d10071d63566
 )
@@ -30,7 +31,6 @@ require (
 	golang.org/x/crypto v0.50.0 // indirect
 	golang.org/x/exp v0.0.0-20260218203240-3dfff04db8fa // indirect
 	golang.org/x/net v0.53.0 // indirect
-	golang.org/x/sync v0.20.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	kernel.org/pub/linux/libs/security/libcap/psx v1.2.77 // indirect
 )

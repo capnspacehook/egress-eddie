@@ -129,7 +129,11 @@ func main() {
 		}
 
 		allowedRules = append(allowedRules, landlock.ConnectTCP(port))
-	} else if config.ResolverIP == "" {
+	} else {
+		// Allow connecting to a DNS resolver over TCP.
+		allowedRules = append(allowedRules, landlock.ConnectTCP(53))
+	}
+	if config.ResolverIP == "" {
 		// Allow reading resolve.conf if no resolver is specified.
 		allowedRules = append(allowedRules, landlock.PathAccess(llsyscall.AccessFSReadFile, "/etc/resolv.conf"))
 	}
@@ -147,17 +151,12 @@ func main() {
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
-	filters, err := egresseddie.CreateFilters(ctx, logger, config, *permissiveMode, *logFullDNSPackets)
+	err = egresseddie.ListenAndFilter(ctx, logger, config, *permissiveMode, *logFullDNSPackets)
 	if err != nil {
 		logger.Fatal("starting filters", zap.Error(err))
 	}
-
-	defer func() {
-		cancel()
-		logger.Info("stopping filters")
-		filters.Stop()
-	}()
 
 	// Install seccomp filters to severely limit what egress-eddie is
 	// allowed to do. The landlock rules plus the seccomp filters
@@ -173,12 +172,6 @@ func main() {
 	// 	return
 	// }
 	// logger.Info("applied seccomp filters", zap.Int("syscalls.allowed", numAllowedSyscalls))
-
-	// Start filters now that seccomp filters have been applied
-	logger.Info("started filtering")
-
-	// TODO: handle shutdown correctly
-	<-ctx.Done()
 }
 
 func buildLogger(logPath string, debugLogs, validateConfig bool) *zap.Logger {
