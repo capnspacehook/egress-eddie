@@ -91,25 +91,27 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 
 	udpSender := config.sender
 	tcpSender := config.sender
-	if config.ResolveWithDoH {
-		if config.sender == nil {
-			dohSender, err := resolve.NewDoHSender(config.DoHURL, config.DoHServerName)
+	if config.sender == nil {
+		if config.ResolveWithDoT {
+			dotSender, err := resolve.NewDoTSender(config.ResolverIP, config.TLSServerName)
+			if err != nil {
+				return err
+			}
+			udpSender = dotSender
+			tcpSender = dotSender
+		} else if config.ResolveWithDoH {
+			dohSender, err := resolve.NewDoHSender(config.DoHURL, config.TLSServerName)
 			if err != nil {
 				return err
 			}
 			udpSender = dohSender
 			tcpSender = dohSender
-		}
-	} else if config.sender == nil {
-		// TODO: deduplicate init logic
-		var err error
-		udpSender, err = resolve.NewUDPSender(config.ResolverIP)
-		if err != nil {
-			return err
-		}
-		tcpSender, err = resolve.NewTCPSender(config.ResolverIP)
-		if err != nil {
-			return err
+		} else {
+			var err error
+			udpSender, tcpSender, err = resolve.NewUDPTCPSenders(config.ResolverIP)
+			if err != nil {
+				return err
+			}
 		}
 	}
 

@@ -28,9 +28,10 @@ const (
 type Config struct {
 	TableName      string
 	ResolverIP     string
+	ResolveWithDoT bool
 	ResolveWithDoH bool
 	DoHURL         string
-	DoHServerName  string
+	TLSServerName  string
 
 	Filters []FilterOptions
 
@@ -113,7 +114,7 @@ func checkConfig(config *Config) error {
 		return errors.New(`"tableName" must be set`)
 	}
 
-	if !config.ResolveWithDoH {
+	if !config.ResolveWithDoT && !config.ResolveWithDoH {
 		if config.ResolverIP != "" {
 			if _, err := netip.ParseAddr(config.ResolverIP); err != nil {
 				return fmt.Errorf(`parsing "resolverIP" %q: %w`, config.ResolverIP, err)
@@ -122,10 +123,10 @@ func checkConfig(config *Config) error {
 
 		if config.DoHURL != "" {
 			return errors.New(`"resolveWithDoH" must be set when "dohURL" is set`)
-		} else if config.DoHServerName != "" {
-			return errors.New(`"resolveWithDoH" must be set when "dohServerName" is set`)
+		} else if config.TLSServerName != "" {
+			return errors.New(`"resolveWithDoT" or "resolveWithDoH" must be set when "tlsServerName" is set`)
 		}
-	} else {
+	} else if config.ResolveWithDoH {
 		if config.ResolverIP != "" {
 			return errors.New(`"resolverIP" must not be set when "resolveWithDoH" is set`)
 		}

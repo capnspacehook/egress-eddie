@@ -53,7 +53,6 @@ func NewSingleFlightSender(sender DNSSender) DNSSender {
 	}
 }
 
-// TODO: key off of the cookie as well if if needed
 func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
 	ri, err := types.NewRequestInfo(dnsReq)
 	if err != nil {
@@ -93,15 +92,21 @@ type standardSender struct {
 	client  *dns.Client
 }
 
-func NewUDPSender(resolverHost string) (DNSSender, error) {
-	return newStandardSender(resolverHost, "udp")
+func NewUDPTCPSenders(resolverHost string) (DNSSender, DNSSender, error) {
+	udpSender, err := newStandardSender(resolverHost, "udp", "")
+	if err != nil {
+		return nil, nil, err
+	}
+	tcpSender := udpSender.(*standardSender)
+	tcpSender.network = "tcp"
+	return udpSender, tcpSender, nil
 }
 
-func NewTCPSender(resolverHost string) (DNSSender, error) {
-	return newStandardSender(resolverHost, "tcp")
+func NewDoTSender(resolverHost, serverName string) (DNSSender, error) {
+	return newStandardSender(resolverHost, "tls", serverName)
 }
 
-func newStandardSender(resolverHost string, network string) (DNSSender, error) {
+func newStandardSender(resolverHost string, network, serverName string) (DNSSender, error) {
 	ur := standardSender{
 		network: network,
 		client:  dns.NewClient(),
@@ -111,7 +116,7 @@ func newStandardSender(resolverHost string, network string) (DNSSender, error) {
 		Timeout:   5 * time.Second,
 		KeepAlive: 3 * time.Second,
 		// TODO: make configurable
-		Control: func(network, address string, c syscall.RawConn) error {
+		Control: func(_, _ string, c syscall.RawConn) error {
 			var sockErr error
 			err := c.Control(func(fd uintptr) {
 				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0xee)
@@ -123,8 +128,19 @@ func newStandardSender(resolverHost string, network string) (DNSSender, error) {
 		},
 	}
 
+	port := "53"
+	if network == "tls" {
+		ur.network = "tcp"
+		ur.client.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			NextProtos: dns.NextProtos,
+			ServerName: serverName,
+		}
+		port = "853"
+	}
+
 	if resolverHost != "" {
-		ur.resolverAddrs = []string{net.JoinHostPort(resolverHost, "53")}
+		ur.resolverAddrs = []string{net.JoinHostPort(resolverHost, port)}
 		return &ur, nil
 	}
 
@@ -141,7 +157,7 @@ func newStandardSender(resolverHost string, network string) (DNSSender, error) {
 			return nil, err
 		}
 
-		ur.resolverAddrs = append(ur.resolverAddrs, net.JoinHostPort(server, conf.Port))
+		ur.resolverAddrs = append(ur.resolverAddrs, net.JoinHostPort(server, port))
 	}
 
 	return &ur, nil
@@ -217,7 +233,7 @@ func NewDoHSender(resolverURL, serverName string) (DNSSender, error) {
 				return dialer.DialContext(ctx, "tcp", addr.String())
 			},
 			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
+				MinVersion: tls.VersionTLS13,
 				NextProtos: dnshttp.NextProtos,
 				ServerName: serverName,
 			},

@@ -37,7 +37,7 @@ func generateConfig() *rapid.Generator[Config] {
 			}
 		}
 		if rapid.Bool().Draw(t, "setDoHServerName") {
-			config.DoHServerName = GenDomainName().Draw(t, "dohServerName")
+			config.TLSServerName = GenDomainName().Draw(t, "dohServerName")
 		}
 
 		numFilters := rapid.IntRange(0, 5).Draw(t, "numFilters")

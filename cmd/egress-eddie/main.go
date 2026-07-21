@@ -97,7 +97,7 @@ func main() {
 
 	// Preload the system root certs if DoH is enabled so we don't have
 	// to allow reading these files in the landlock rules.
-	if config.ResolveWithDoH {
+	if config.ResolveWithDoT || config.ResolveWithDoH {
 		_, err := x509.SystemCertPool()
 		if err != nil {
 			logger.Fatal("loading system certificates", zap.Error(err))
@@ -113,7 +113,10 @@ func main() {
 			landlock.PathAccess(llsyscall.AccessFSWriteFile, *logPath),
 		}
 	}
-	if config.ResolveWithDoH {
+	if config.ResolveWithDoT {
+		// Allow connecting to a DNS resolver over DoT.
+		allowedRules = append(allowedRules, landlock.ConnectTCP(853))
+	} else if config.ResolveWithDoH {
 		// Allow connecting to 443 over TCP if DoH resolving is enabled.
 		u, err := url.Parse(config.DoHURL)
 		if err != nil {
