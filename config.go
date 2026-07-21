@@ -114,13 +114,10 @@ func checkConfig(config *Config) error {
 		return errors.New(`"tableName" must be set`)
 	}
 
+	if config.ResolveWithDoT && config.ResolveWithDoH {
+		return errors.New(`"resolveWithDoT" and "resolveWithDoH" are mutually exclusive`)
+	}
 	if !config.ResolveWithDoT && !config.ResolveWithDoH {
-		if config.ResolverIP != "" {
-			if _, err := netip.ParseAddr(config.ResolverIP); err != nil {
-				return fmt.Errorf(`parsing "resolverIP" %q: %w`, config.ResolverIP, err)
-			}
-		}
-
 		if config.DoHURL != "" {
 			return errors.New(`"resolveWithDoH" must be set when "dohURL" is set`)
 		} else if config.TLSServerName != "" {
@@ -149,6 +146,12 @@ func checkConfig(config *Config) error {
 		}
 		if dohURL.Path != "" {
 			return fmt.Errorf(`DoH URL %q has a path`, config.DoHURL)
+		}
+	}
+
+	if config.ResolverIP != "" {
+		if _, err := netip.ParseAddr(config.ResolverIP); err != nil {
+			return fmt.Errorf(`parsing "resolverIP" %q: %w`, config.ResolverIP, err)
 		}
 	}
 

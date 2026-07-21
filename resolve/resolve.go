@@ -97,9 +97,12 @@ func NewUDPTCPSenders(resolverHost string) (DNSSender, DNSSender, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	tcpSender := udpSender.(*standardSender)
+
+	// copy the UDP sender and change the network to avoid the duplicate
+	// setup logic for the TCP sender
+	tcpSender := *udpSender.(*standardSender)
 	tcpSender.network = "tcp"
-	return udpSender, tcpSender, nil
+	return udpSender, &tcpSender, nil
 }
 
 func NewDoTSender(resolverHost, serverName string) (DNSSender, error) {
@@ -163,16 +166,16 @@ func newStandardSender(resolverHost string, network, serverName string) (DNSSend
 	return &ur, nil
 }
 
-func (s *standardSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
+func (s *standardSender) SendRequest(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
 	for _, addr := range s.resolverAddrs {
 		for range numRetries {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 
-			dnsResp, _, err = s.client.Exchange(ctx, dnsReq, s.network, addr)
+			resp, _, err = s.client.Exchange(ctx, req, s.network, addr)
 			if err == nil {
-				return
+				return resp, nil
 			}
 		}
 	}

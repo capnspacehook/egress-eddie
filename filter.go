@@ -530,8 +530,8 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	// and they don't need to be passed through
 	req.Pseudo = req.Pseudo[:0]
 	if udp {
-		// Clamp the message size ceiling to a reasonable value
-		req.UDPSize = min(req.UDPSize, dns.DefaultMsgSize)
+		// Clamp the message size to a reasonable value
+		req.UDPSize = min(max(req.UDPSize, dns.MinMsgSize), dns.DefaultMsgSize)
 	} else {
 		req.UDPSize = 0
 	}
