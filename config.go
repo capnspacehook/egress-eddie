@@ -18,7 +18,12 @@ import (
 	"github.com/capnspacehook/egress-eddie/resolve"
 )
 
-const globTokens = `*?[]{}\`
+const (
+	globTokens = `*?[]{}\`
+
+	defaultMinTTL = 30 * time.Second
+	defaultMaxTTL = 24 * time.Hour
+)
 
 type Config struct {
 	TableName      string
@@ -36,13 +41,17 @@ type FilterOptions struct {
 	Name            string
 	ListenPort      uint16
 	AllowAllDomains bool
-	AllowAnswersFor time.Duration
+	MinTTL          time.Duration
+	MaxTTL          time.Duration
 
 	AllowedDomains []string
 	AllowedTargets []string
 
 	AllowedAnswerCIDRs    []netip.Prefix
 	DisallowedAnswerCIDRs []netip.Prefix
+
+	minTTLSecs uint32
+	maxTTLSecs uint32
 
 	allowedDomainMatchers []glob.Glob
 	allowedTargetMatchers []glob.Glob
@@ -153,15 +162,25 @@ func checkConfig(config *Config) error {
 		if len(filterOpt.AllowedDomains) > 0 && filterOpt.AllowAllDomains {
 			return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, filterOpt.Name)
 		}
-		if filterOpt.AllowAnswersFor == 0 && len(filterOpt.AllowedDomains) > 0 {
-			return fmt.Errorf(`filter %q: "allowAnswersFor" must be set when "allowedDomains" is not empty`, filterOpt.Name)
+
+		if filterOpt.MinTTL < 0 {
+			return fmt.Errorf(`filter %q: "minTTL" must be a positive duration`, filterOpt.Name)
 		}
-		if filterOpt.AllowAnswersFor == 0 && filterOpt.AllowAllDomains {
-			return fmt.Errorf(`filter %q: "allowAnswersFor" must be set when "allowAllDomains" is true`, filterOpt.Name)
+		if filterOpt.MaxTTL < 0 {
+			return fmt.Errorf(`filter %q: "maxTTL" must be a positive duration`, filterOpt.Name)
 		}
-		if filterOpt.AllowAnswersFor < 0 {
-			return fmt.Errorf(`filter %q: "allowAnswersFor" must not be negative`, filterOpt.Name)
+		if filterOpt.MinTTL == 0 {
+			config.Filters[i].MinTTL = defaultMinTTL
 		}
+		if filterOpt.MaxTTL == 0 {
+			config.Filters[i].MaxTTL = defaultMaxTTL
+		}
+		if config.Filters[i].MinTTL > config.Filters[i].MaxTTL {
+			return fmt.Errorf(`filter %q: "minTTL" must be less than or equal to "maxTTL"`, filterOpt.Name)
+		}
+
+		config.Filters[i].minTTLSecs = uint32(config.Filters[i].MinTTL / time.Second)
+		config.Filters[i].maxTTLSecs = uint32(config.Filters[i].MaxTTL / time.Second)
 
 		for j, name := range filterOpt.AllowedDomains {
 			isPattern := strings.ContainsAny(name, globTokens)

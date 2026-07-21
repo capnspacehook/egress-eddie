@@ -48,7 +48,6 @@ tableName = "egress-eddie"
 [[filters]]
 name = "test"
 listenPort = 9001
-allowAnswersFor = "3s"
 allowedDomains = [
 	"google.com",
 	"*.google.com",
@@ -202,7 +201,6 @@ tableName = "egress-eddie"
 [[filters]]
 name = "test"
 listenPort = 9001
-allowAnswersFor = "1m"
 allowAllDomains = true`
 	const ruleset = `
 table inet egress-eddie {

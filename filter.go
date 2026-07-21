@@ -319,14 +319,7 @@ func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Ms
 	}
 	logger := f.logger.With(zap.Stringer("conn.src", dstAddr))
 
-	if warnLvl, err := f.handleRequest(ctx, logger, w, req); err != nil {
-		if warnLvl {
-			logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
-		} else {
-			logger.Info("dropping request", f.dropReasonFields(err, req)...)
-		}
-	}
-
+	f.handleRequest(ctx, logger, w, req)
 	logger.Debug("handled request")
 }
 
@@ -341,17 +334,19 @@ func netAddrToAddrPort(addr net.Addr) (netip.AddrPort, error) {
 	}
 }
 
-func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) (bool, error) {
+func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) {
 	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
 
 	isUDP := dnsutil.Network(w) == "udp"
 	ri, err := f.validateRequest(req, isUDP)
 	if err != nil {
-		return false, err
+		logger.Info("dropping request", f.dropReasonFields(err, req)...)
+		return
 	}
 
 	if err := prepareForwardRequest(req, isUDP); err != nil {
-		return true, fmt.Errorf("preparing request: %w", err)
+		logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
+		return
 	}
 	sender := f.tcpSender
 	if isUDP {
@@ -361,20 +356,24 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	logger.Debug("forwarding request", dnsFields(req, f.fullDNSLogging)...)
 	resp, err := sender.SendRequest(ctx, req)
 	if err != nil {
-		return true, fmt.Errorf("forwarding request: %w", err)
+		logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
+		return
 	}
 
 	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateResponse(ri, resp)
 	if err != nil {
-		return false, err
+		logger.Info("dropping response", f.dropReasonFields(err, resp)...)
+		return
 	}
 	if err := f.handleAnswers(ipv4ToAllow, ipv6ToAllow, allowedTargets); err != nil {
-		return true, err
+		logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
+		return
 	}
 
-	truncated, err := prepareRequestResponse(ri, req, resp, isUDP)
+	truncated, err := f.prepareRequestResponse(ri, req, resp, isUDP)
 	if err != nil {
-		return true, fmt.Errorf("preparing response: %w", err)
+		logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
+		return
 	}
 	if truncated {
 		logger.Info("sending truncated response", dnsFields(resp, f.fullDNSLogging)...)
@@ -383,10 +382,8 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	}
 
 	if _, err := io.Copy(w, resp); err != nil {
-		return true, fmt.Errorf("writing response: %w", err)
+		logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
 	}
-
-	return false, nil
 }
 
 func (f *filter) validateRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.RequestInfo, error) {
@@ -454,7 +451,7 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	return nil
 }
 
-func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {
+func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
 	// confirm that the request and response ID and question matches
 	if err := f.compareReqResp(reqInfo, resp); err != nil {
 		return nil, nil, nil, err
@@ -509,10 +506,10 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg) error 
 	return nil
 }
 
-func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]netip.Addr, []netip.Addr, []string, error) {
-	var ipv4ToAllow []netip.Addr
-	var ipv6ToAllow []netip.Addr
-	var allowedTargets []string
+func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
+	ipv4ToAllow := make(map[netip.Addr]uint32)
+	ipv6ToAllow := make(map[netip.Addr]uint32)
+	allowedTargets := make(map[string]uint32)
 
 	for _, a := range resp.Answer {
 		h := a.Header()
@@ -530,7 +527,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]ne
 
 		// if the owner name is a target from a previous allowed RR it's
 		// safe to allow it
-		if !slices.Contains(allowedTargets, prepareDomainName(h.Name)) {
+		if _, ok := allowedTargets[prepareDomainName(h.Name)]; !ok {
 			ok, err := f.validateName(rrType, h.Name)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(rrType), err)
@@ -553,7 +550,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]ne
 			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
 				return nil, nil, nil, fmt.Errorf("IP address in A answer: %w", err)
 			}
-			ipv4ToAllow = append(ipv4ToAllow, answer.Addr)
+			ipv4ToAllow[answer.Addr] = f.clampTTL(answer.Hdr.TTL)
 		case *dns.AAAA:
 			emptyTarget = true
 			if !answer.Addr.Is6() {
@@ -565,7 +562,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]ne
 			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
 				return nil, nil, nil, fmt.Errorf("IP address in AAAA answer: %w", err)
 			}
-			ipv6ToAllow = append(ipv6ToAllow, answer.Addr)
+			ipv6ToAllow[answer.Addr] = f.clampTTL(answer.Hdr.TTL)
 		case *dns.CNAME:
 			target = answer.Target
 		case *dns.SRV:
@@ -579,6 +576,10 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]ne
 		default:
 			// allowed RR type that we don't check
 		}
+
+		ttl := f.clampTTL(a.Header().TTL)
+		a.Header().TTL = ttl
+
 		if emptyTarget || target == "." {
 			continue
 		}
@@ -590,7 +591,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) ([]ne
 		if !ok {
 			return nil, nil, nil, fmt.Errorf("target domain name %q in answer is not allowed", target)
 		}
-		allowedTargets = append(allowedTargets, prepareDomainName(target))
+		allowedTargets[prepareDomainName(target)] = ttl
 	}
 
 	return ipv4ToAllow, ipv6ToAllow, allowedTargets, nil
@@ -686,27 +687,30 @@ func (f *filter) domainNameAllowed(domain string, isTarget bool) (bool, error) {
 	return f.allowedTargets.Exists(lowerDomain), nil
 }
 
+func (f *filter) clampTTL(secs uint32) uint32 {
+	return min(max(secs, f.opts.minTTLSecs), f.opts.maxTTLSecs)
+}
+
 // handleAnswers allows IPs and domains in answers of a DNS response;
 // this should not be called until the DNS response is fully validated.
-func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow []netip.Addr, allowedTargets []string) error {
-	ttl := f.opts.AllowAnswersFor
+func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, allowedTargets map[string]uint32) error {
 	if len(ipv4ToAllow) == 0 && len(ipv6ToAllow) == 0 {
-		f.addAllowedTargets(allowedTargets, ttl)
+		f.addAllowedTargets(allowedTargets)
 		return nil
 	}
 
-	ipv4Elems := make([]nftables.SetElement, len(ipv4ToAllow))
-	for i, ip := range ipv4ToAllow {
-		ipv4Elems[i] = nftables.SetElement{
+	ipv4Elems := make([]nftables.SetElement, 0, len(ipv4ToAllow))
+	for ip, ttl := range ipv4ToAllow {
+		ipv4Elems = append(ipv4Elems, nftables.SetElement{
 			Key:     ip.AsSlice(),
-			Timeout: ttl,
-		}
+			Timeout: time.Duration(ttl) * time.Second,
+		})
 	}
 	ipv6Elems := make([]nftables.SetElement, 0, len(ipv6ToAllow))
-	for _, ip := range ipv6ToAllow {
+	for ip, ttl := range ipv6ToAllow {
 		ipv6Elems = append(ipv6Elems, nftables.SetElement{
 			Key:     ip.AsSlice(),
-			Timeout: ttl,
+			Timeout: time.Duration(ttl) * time.Second,
 		})
 	}
 
@@ -724,19 +728,19 @@ func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow []netip.Addr, allowedTar
 		return fmt.Errorf("setting nftables set elements: %w", err)
 	}
 
-	f.addAllowedTargets(allowedTargets, ttl)
+	f.addAllowedTargets(allowedTargets)
 
 	return nil
 }
 
-func (f *filter) addAllowedTargets(allowedTargets []string, ttl time.Duration) {
-	for _, target := range allowedTargets {
-		f.allowedTargets.Add(target, ttl)
+func (f *filter) addAllowedTargets(allowedTargets map[string]uint32) {
+	for target, ttl := range allowedTargets {
+		f.allowedTargets.Add(target, time.Duration(ttl)*time.Second)
 	}
 }
 
-func prepareRequestResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) (bool, error) {
-	stripResponse(reqInfo, resp)
+func (f *filter) prepareRequestResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) (bool, error) {
+	f.stripResponse(reqInfo, resp)
 
 	var truncated bool
 	if isUDP {
@@ -774,8 +778,7 @@ func prepareRequestResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP
 	return truncated, nil
 }
 
-// TODO: clamp SOA header TTL and MinTTL based on config
-func stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
+func (f *filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 	// strip additional records, they aren't required and could be used
 	// as a covert channel
 	resp.Extra = resp.Extra[:0]
@@ -800,6 +803,9 @@ func stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 		if !ok || soa.Hdr.Class != reqInfo.Class || !dnsutil.IsBelow(soa.Hdr.Name, qname) {
 			continue
 		}
+
+		soa.Hdr.TTL = f.clampTTL(soa.Hdr.TTL)
+		soa.Minttl = f.clampTTL(soa.Minttl)
 
 		// zero out the SOA fields that should not be required for
 		// normal usage; they can be used as a covert channel as well=

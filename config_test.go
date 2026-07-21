@@ -46,7 +46,8 @@ func generateConfig() *rapid.Generator[Config] {
 			f := FilterOptions{
 				Name:            rapid.String().Draw(t, "filterName"),
 				AllowAllDomains: rapid.Bool().Draw(t, "allowAllDomains"),
-				AllowAnswersFor: time.Second * time.Duration(rapid.IntRange(0, 100).Draw(t, "allowAnswersFor")),
+				MinTTL:          time.Second * time.Duration(rapid.Int().Draw(t, "minTTL")),
+				MaxTTL:          time.Second * time.Duration(rapid.Int().Draw(t, "maxTTL")),
 			}
 			if rapid.Bool().Draw(t, "setDNSQueue") {
 				f.ListenPort = rapid.Uint16Range(1, 100).Draw(t, "dnsQueue")
