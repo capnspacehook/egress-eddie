@@ -59,6 +59,7 @@ func createResponse(req *dns.Msg, rcode uint16) *dns.Msg {
 		Data: make([]byte, 0, len(req.Data)),
 	}
 	dnsutil.SetReply(resp, req)
+	resp.RecursionAvailable = true
 	resp.Rcode = rcode
 
 	return resp

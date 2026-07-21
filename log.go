@@ -13,17 +13,17 @@ import (
 // dnsFields returns a list of fields for a zap logger that describes
 // a DNS packet.
 func dnsFields(dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
-	var (
-		fields []zap.Field
-		flags  []string
-	)
-
+	var fields []zap.Field
 	if fullDNSLogging {
 		fields = append(fields,
 			zap.Uint16("id", dnsMsg.ID),
-			zap.Bool("qr", dnsMsg.Response),
 			zap.Uint8("opcode", dnsMsg.Opcode),
 		)
+
+		var flags []string
+		if dnsMsg.Response {
+			flags = append(flags, "qr")
+		}
 		if dnsMsg.Authoritative {
 			flags = append(flags, "aa")
 		}
@@ -56,7 +56,6 @@ func dnsFields(dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
 		}
 
 		fields = append(fields, zap.Strings("flags", flags))
-
 		if dnsMsg.Response {
 			fields = append(fields, zap.String("resp-code", rcodeToString(dnsMsg.Rcode)))
 		}
