@@ -55,13 +55,12 @@ func NewSingleFlightSender(sender DNSSender) DNSSender {
 
 // TODO: key off of the cookie as well if if needed
 func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
-	ri, err := types.NewRequestInfo(dnsReq, false)
+	ri, err := types.NewRequestInfo(dnsReq)
 	if err != nil {
 		return nil, err
 	}
 	// clear the ID so semantically equivalent requests are grouped
 	// together
-	ri.OriginalID = 0
 	ri.ID = 0
 
 	respMsg, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {

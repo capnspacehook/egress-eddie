@@ -38,11 +38,12 @@ type Config struct {
 }
 
 type FilterOptions struct {
-	Name            string
-	ListenPort      uint16
-	AllowAllDomains bool
-	MinTTL          time.Duration
-	MaxTTL          time.Duration
+	Name             string
+	ListenPort       uint16
+	AllowAllDomains  bool
+	MinTTL           time.Duration
+	MaxTTL           time.Duration
+	DisallowedAction string
 
 	AllowedDomains []string
 	AllowedTargets []string
@@ -52,10 +53,19 @@ type FilterOptions struct {
 
 	minTTLSecs uint32
 	maxTTLSecs uint32
+	action     disallowedAction
 
 	allowedDomainMatchers []glob.Glob
 	allowedTargetMatchers []glob.Glob
 }
+
+type disallowedAction uint8
+
+const (
+	drop disallowedAction = iota
+	refuseRcode
+	nxdomainRcode
+)
 
 func ParseConfig(confPath string) (*Config, error) {
 	data, err := os.ReadFile(confPath)
@@ -181,6 +191,19 @@ func checkConfig(config *Config) error {
 
 		config.Filters[i].minTTLSecs = uint32(config.Filters[i].MinTTL / time.Second)
 		config.Filters[i].maxTTLSecs = uint32(config.Filters[i].MaxTTL / time.Second)
+
+		if filterOpt.DisallowedAction != "" {
+			switch strings.ToLower(filterOpt.DisallowedAction) {
+			case "drop":
+				config.Filters[i].action = drop
+			case "refusedrcode":
+				config.Filters[i].action = refuseRcode
+			case "nxdomainrcode":
+				config.Filters[i].action = nxdomainRcode
+			default:
+				return fmt.Errorf(`filter %q: valid values for "disallowedAction" are "drop", "refusedRcode", or "nxdomainRcode"`, filterOpt.Name)
+			}
+		}
 
 		for j, name := range filterOpt.AllowedDomains {
 			isPattern := strings.ContainsAny(name, globTokens)

@@ -1,6 +1,9 @@
 package egresseddie
 
 import (
+	"fmt"
+	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -38,6 +41,27 @@ func init() {
 	for k, v := range dns.CodeToString {
 		lowerEDNSCodeStrings[k] = strings.ToLower(v)
 	}
+}
+
+func netAddrToAddrPort(addr net.Addr) (netip.AddrPort, error) {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.AddrPort(), nil
+	case *net.UDPAddr:
+		return a.AddrPort(), nil
+	default:
+		return netip.AddrPort{}, fmt.Errorf("unknown address type %T", addr)
+	}
+}
+
+func createResponse(req *dns.Msg, rcode uint16) *dns.Msg {
+	resp := &dns.Msg{
+		Data: make([]byte, 0, len(req.Data)),
+	}
+	dnsutil.SetReply(resp, req)
+	resp.Rcode = rcode
+
+	return resp
 }
 
 func stripPrefixLabels(domain string) (string, int) {

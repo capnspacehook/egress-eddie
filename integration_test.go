@@ -48,6 +48,9 @@ tableName = "egress-eddie"
 [[filters]]
 name = "test"
 listenPort = 9001
+minTTL = "3s"
+maxTTL = "3s"
+disallowedAction = "refusedRcode"
 allowedDomains = [
 	"google.com",
 	"*.google.com",

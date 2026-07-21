@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -59,6 +58,25 @@ type filter struct {
 	tcpSender      resolve.DNSSender
 	addrChecker    *ssrf.Guardian
 	allowedTargets *timedcache.TimedCache[string, struct{}]
+}
+
+type filterError struct {
+	serveFail bool
+	error
+}
+
+func serveFailError(err error) filterError {
+	return filterError{
+		serveFail: true,
+		error:     err,
+	}
+}
+
+func disallowedError(err error) filterError {
+	return filterError{
+		serveFail: false,
+		error:     err,
+	}
 }
 
 func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
@@ -196,6 +214,19 @@ func (d *dnsServer) close() {
 	d.filter.allowedTargets.Stop()
 }
 
+func (f *filter) newServer(listenPort uint16) *dns.Server {
+	srv := dns.NewServer()
+	srv.Addr = ":" + strconv.FormatUint(uint64(listenPort), 10)
+	srv.UDPSize = dns.DefaultMsgSize
+	srv.MsgPool = pool.New(srv.UDPSize)
+
+	srv.MsgInvalidFunc = f.handleInvalidMsg
+	srv.MsgAcceptFunc = f.handleMsgAccept
+	srv.Handler = f
+
+	return srv
+}
+
 func serve(ctx context.Context, logger *zap.Logger, srv *dns.Server) error {
 	started := make(chan struct{})
 	srv.NotifyStartedFunc = func(_ context.Context) { close(started) }
@@ -287,19 +318,6 @@ func findOrCreateSet(table *nftables.Table, filterName string, ipv6 bool) (*nfta
 	return set, nil
 }
 
-func (f *filter) newServer(listenPort uint16) *dns.Server {
-	srv := dns.NewServer()
-	srv.Addr = ":" + strconv.FormatUint(uint64(listenPort), 10)
-	srv.UDPSize = dns.DefaultMsgSize
-	srv.MsgPool = pool.New(srv.UDPSize)
-
-	srv.MsgInvalidFunc = f.handleInvalidMsg
-	srv.MsgAcceptFunc = f.handleMsgAccept
-	srv.Handler = f
-
-	return srv
-}
-
 func (f *filter) handleInvalidMsg(req *dns.Msg, err error) {
 	f.logger.Warn("invalid DNS message", zap.Error(err))
 }
@@ -308,7 +326,6 @@ func (f *filter) handleMsgAccept(m *dns.Msg) dns.MsgAcceptAction {
 	return dns.MsgAccept
 }
 
-// TODO: send SRVFAIL, REFUSED etc
 // TODO: handle permissive mode
 func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
 	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
@@ -320,73 +337,117 @@ func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Ms
 	logger := f.logger.With(zap.Stringer("conn.src", dstAddr))
 
 	f.handleRequest(ctx, logger, w, req)
-	logger.Debug("handled request")
-}
-
-func netAddrToAddrPort(addr net.Addr) (netip.AddrPort, error) {
-	switch a := addr.(type) {
-	case *net.TCPAddr:
-		return a.AddrPort(), nil
-	case *net.UDPAddr:
-		return a.AddrPort(), nil
-	default:
-		return netip.AddrPort{}, fmt.Errorf("unknown address type %T", addr)
-	}
 }
 
 func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) {
 	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
 
 	isUDP := dnsutil.Network(w) == "udp"
-	ri, err := f.validateRequest(req, isUDP)
+	resp, err := f.forwardRequest(ctx, logger, req, isUDP)
 	if err != nil {
-		logger.Info("dropping request", f.dropReasonFields(err, req)...)
+		var rcode uint16
+		if filterErr, ok := errors.AsType[filterError](err); ok {
+			if filterErr.serveFail {
+				if resp != nil {
+					logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
+				} else {
+					logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
+				}
+				// if this an error on our part let the client know
+				rcode = dns.RcodeServerFailure
+			} else {
+				if resp != nil {
+					logger.Info("response rejected", f.dropReasonFields(err, resp)...)
+				} else {
+					logger.Info("request rejected", f.dropReasonFields(err, req)...)
+				}
+
+				switch f.opts.action {
+				case drop:
+					return
+				case refuseRcode:
+					rcode = dns.RcodeRefused
+				case nxdomainRcode:
+					rcode = dns.RcodeNameError
+				}
+			}
+		} else {
+			// all errors from forwardRequest should be filterError so
+			// this should never happen but handle it just in case
+			logger.Error("unknown error", zap.Error(err))
+			rcode = dns.RcodeServerFailure
+		}
+
+		resp = createResponse(req, rcode)
+	}
+	logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
+
+	if _, err := io.Copy(w, resp); err != nil {
+		logger.Warn("failed to send response", f.dropErrorFields(err, resp)...)
 		return
 	}
 
-	if err := prepareForwardRequest(req, isUDP); err != nil {
-		logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
-		return
+	logger.Debug("handled request")
+}
+
+func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, err error) {
+	ri, err := f.validateRequest(req)
+	if err != nil {
+		return nil, disallowedError(err)
 	}
+
+	var udpUpstream bool
 	sender := f.tcpSender
 	if isUDP {
 		sender = f.udpSender
+		udpUpstream = sender.TransportType() == "udp"
+	}
+
+	if udpUpstream {
+		// randomize the ID and question name, this will help detect
+		// blind spoofing attempts if we're forwarding over UDP
+		randomizeRequest(&ri, req)
+	}
+	var reqRespReset bool
+	defer func() {
+		if udpUpstream && !reqRespReset {
+			restoreRequestResponse(ri, req, resp)
+		}
+	}()
+
+	if err := prepareForwardRequest(req, isUDP); err != nil {
+		return nil, serveFailError(err)
 	}
 
 	logger.Debug("forwarding request", dnsFields(req, f.fullDNSLogging)...)
-	resp, err := sender.SendRequest(ctx, req)
+	resp, err = sender.SendRequest(ctx, req)
 	if err != nil {
-		logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
-		return
+		return nil, serveFailError(err)
 	}
 
 	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateResponse(ri, resp)
 	if err != nil {
-		logger.Info("dropping response", f.dropReasonFields(err, resp)...)
-		return
+		return resp, disallowedError(err)
 	}
 	if err := f.handleAnswers(ipv4ToAllow, ipv6ToAllow, allowedTargets); err != nil {
-		logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
-		return
+		return resp, serveFailError(err)
 	}
 
-	truncated, err := f.prepareRequestResponse(ri, req, resp, isUDP)
-	if err != nil {
-		logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
-		return
-	}
-	if truncated {
-		logger.Info("sending truncated response", dnsFields(resp, f.fullDNSLogging)...)
-	} else {
-		logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
+	if udpUpstream {
+		// restore the request and response IDs and names so logs will be
+		// accurate and callers can match the request to the response
+		restoreRequestResponse(ri, req, resp)
+		reqRespReset = true
 	}
 
-	if _, err := io.Copy(w, resp); err != nil {
-		logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
+	if err := f.prepareResponse(ri, req, resp, isUDP); err != nil {
+		return resp, serveFailError(err)
 	}
+
+	return resp, nil
 }
 
-func (f *filter) validateRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.RequestInfo, error) {
+func (f *filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) {
 	if len(dnsMsg.Question) == 0 {
 		// drop DNS requests with no questions; this probably
 		// doesn't happen in practice but doesn't hurt to
@@ -401,7 +462,7 @@ func (f *filter) validateRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.Requ
 		return types.RequestInfo{}, errors.New("response sent as request")
 	}
 
-	ri, err := types.NewRequestInfo(dnsMsg, randomizeReq)
+	ri, err := types.NewRequestInfo(dnsMsg)
 	if err != nil {
 		return types.RequestInfo{}, err
 	}
@@ -416,17 +477,46 @@ func (f *filter) validateRequest(dnsMsg *dns.Msg, randomizeReq bool) (types.Requ
 		return types.RequestInfo{}, fmt.Errorf("question type %s is not allowed", rrTypeToString(ri.Type))
 	}
 
-	// use the original name as it will likely be lowercased already
-	// meaning less work for the validator
-	ok, err := f.validateName(ri.Type, ri.OriginalName)
+	ok, err := f.validateName(ri.Type, ri.Name)
 	if err != nil {
-		return types.RequestInfo{}, fmt.Errorf("validating domain name %q in question: %w", ri.OriginalName, err)
+		return types.RequestInfo{}, fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)
 	}
 	if !ok {
-		return types.RequestInfo{}, fmt.Errorf("domain name %q in question is not allowed", ri.OriginalName)
+		return types.RequestInfo{}, fmt.Errorf("domain name %q in question is not allowed", ri.Name)
 	}
 
 	return ri, nil
+}
+
+func randomizeRequest(ri *types.RequestInfo, req *dns.Msg) {
+	ri.OriginalID = req.ID
+	ri.OriginalName = req.Question[0].Header().Name
+	ri.ID = dns.ID()
+	ri.Name = dnsutil.Randomize(ri.Name)
+
+	req.ID = ri.ID
+	req.Question[0].Header().Name = ri.Name
+}
+
+func restoreRequestResponse(ri types.RequestInfo, req, resp *dns.Msg) {
+	// restore the original ID and name so details in the logs are
+	// accurate to the original request
+	req.ID = ri.OriginalID
+	// the request should be validated already so this is safe
+	req.Question[0].Header().Name = ri.OriginalName
+
+	if resp != nil {
+		// the response may not be validated so check just in case
+		if len(resp.Question) == 0 || resp.Question[0].Header() == nil {
+			return
+		}
+
+		// restore the ID and name originally in the request so clients
+		// can match the request to the response correctly
+		resp.ID = ri.OriginalID
+		resp.Question[0].Header().Name = ri.OriginalName
+		resp.Data = resp.Data[:0]
+	}
 }
 
 func prepareForwardRequest(req *dns.Msg, udp bool) error {
@@ -705,6 +795,7 @@ func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, a
 			Key:     ip.AsSlice(),
 			Timeout: time.Duration(ttl) * time.Second,
 		})
+		f.logger.Debug("adding IPv4 addr", zap.Stringer("ip", ip), zap.Duration("ttl", time.Duration(ttl)*time.Second))
 	}
 	ipv6Elems := make([]nftables.SetElement, 0, len(ipv6ToAllow))
 	for ip, ttl := range ipv6ToAllow {
@@ -712,6 +803,7 @@ func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, a
 			Key:     ip.AsSlice(),
 			Timeout: time.Duration(ttl) * time.Second,
 		})
+		f.logger.Debug("adding IPv6 addr", zap.Stringer("ip", ip), zap.Duration("ttl", time.Duration(ttl)*time.Second))
 	}
 
 	nft, err := nftables.New()
@@ -739,23 +831,12 @@ func (f *filter) addAllowedTargets(allowedTargets map[string]uint32) {
 	}
 }
 
-func (f *filter) prepareRequestResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) (bool, error) {
+func (f *filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) error {
 	f.stripResponse(reqInfo, resp)
 
-	var truncated bool
 	if isUDP {
-		// restore the original ID and name so details in the logs are
-		// accurate to the original request
-		req.ID = reqInfo.OriginalID
-		req.Question[0].Header().Name = reqInfo.OriginalName
-
-		// restore the ID and name originally in the request so clients
-		// can match the request to the response correctly
-		resp.ID = reqInfo.OriginalID
-		resp.Question[0].Header().Name = reqInfo.OriginalName
-
 		if err := resp.Pack(); err != nil {
-			return false, fmt.Errorf("encoding response: %w", err)
+			return fmt.Errorf("packing response: %w", err)
 		}
 
 		// truncate the response if needed; this shouldn't happen when we're
@@ -765,17 +846,16 @@ func (f *filter) prepareRequestResponse(reqInfo types.RequestInfo, req, resp *dn
 		if len(resp.Data) > int(maxSize) {
 			dnsutil.Truncate(resp)
 			if err := resp.Pack(); err != nil {
-				return false, fmt.Errorf("encoding response: %w", err)
+				return fmt.Errorf("packing response: %w", err)
 			}
-			truncated = true
 		}
 	} else {
 		if err := resp.Pack(); err != nil {
-			return false, fmt.Errorf("encoding response: %w", err)
+			return fmt.Errorf("packing response: %w", err)
 		}
 	}
 
-	return truncated, nil
+	return nil
 }
 
 func (f *filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
