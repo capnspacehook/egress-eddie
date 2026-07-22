@@ -72,29 +72,6 @@ type filter struct {
 	allowedTargets *timedcache.TimedCache[string, struct{}]
 }
 
-type filterError struct {
-	serveFail bool
-	error
-}
-
-func (f filterError) Unwrap() error {
-	return f.error
-}
-
-func serveFailError(err error) filterError {
-	return filterError{
-		serveFail: true,
-		error:     err,
-	}
-}
-
-func disallowedError(err error) filterError {
-	return filterError{
-		serveFail: false,
-		error:     err,
-	}
-}
-
 func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
 	nft, err := nftables.New()
 	if err != nil {
@@ -417,6 +394,10 @@ func (f *filter) handleMsgAccept(m *dns.Msg) dns.MsgAcceptAction {
 	return dns.MsgAccept
 }
 
+func (f *filter) newErrorGate() *errorGate {
+	return &errorGate{permissive: f.permissiveMode}
+}
+
 // TODO: handle permissive mode
 func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
 	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
@@ -461,13 +442,20 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 					logger.Info("request rejected", f.dropReasonFields(err, req)...)
 				}
 
-				switch f.opts.action {
-				case drop:
-					return
-				case refuseRcode:
-					rcode = dns.RcodeRefused
-				case nxdomainRcode:
-					rcode = dns.RcodeNameError
+				// if the message is malformed let the client know
+				// unless the disallowed action is to drop, then honor
+				// that
+				if errors.Is(filterErr, errMalformed) && f.opts.action != drop {
+					rcode = dns.RcodeFormatError
+				} else {
+					switch f.opts.action {
+					case drop:
+						return
+					case refuseRcode:
+						rcode = dns.RcodeRefused
+					case nxdomainRcode:
+						rcode = dns.RcodeNameError
+					}
 				}
 			}
 		} else {
@@ -477,7 +465,9 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 			rcode = dns.RcodeServerFailure
 		}
 
-		resp = createResponse(req, rcode)
+		if !f.permissiveMode {
+			resp = createResponse(req, rcode)
+		}
 	}
 	logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
 
@@ -497,8 +487,9 @@ func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		defer f.sem.Release(1)
 	}
 
+	errGate := f.newErrorGate()
 	ri, err := f.validateRequest(req)
-	if err != nil {
+	if err != nil && errGate.stop(err) {
 		return nil, disallowedError(err)
 	}
 
@@ -533,7 +524,7 @@ func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	logger.Debug("received response", dnsFields(resp, f.fullDNSLogging)...)
 
 	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateResponse(ri, resp, udpUpstream)
-	if err != nil {
+	if err != nil && errGate.stop(err) {
 		return resp, disallowedError(err)
 	}
 	if err := f.handleAnswers(ipv4ToAllow, ipv6ToAllow, allowedTargets); err != nil {
@@ -551,51 +542,67 @@ func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		return resp, serveFailError(err)
 	}
 
+	if f.permissiveMode && !errGate.empty() {
+		return resp, disallowedError(errGate)
+	}
+
 	return resp, nil
 }
 
 func (f *filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) {
 	if len(dnsMsg.Question) == 0 {
-		// drop DNS requests with no questions; this probably
-		// doesn't happen in practice but doesn't hurt to
-		// handle this case
-		return types.RequestInfo{}, errors.New("no questions in request")
-	} else if len(dnsMsg.Question) > 1 {
-		// drop DNS requests with more than one question; this is
-		// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
-		return types.RequestInfo{}, fmt.Errorf("%d questions present in request, expected 1", len(dnsMsg.Question))
+		return types.RequestInfo{}, fmt.Errorf("%w: no questions in request", errMalformed)
+	} else if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
+		return types.RequestInfo{}, fmt.Errorf("%w: response sent as request", errMalformed)
 	}
-	if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
-		return types.RequestInfo{}, errors.New("response sent as request")
-	}
-	if len(dnsMsg.Extra) > 0 {
-		return types.RequestInfo{}, errors.New("additional records present in request")
-	}
-
 	ri, err := types.NewRequestInfo(dnsMsg)
 	if err != nil {
-		return types.RequestInfo{}, err
+		return types.RequestInfo{}, fmt.Errorf("%w: %w", errMalformed, err)
+	}
+
+	errGate := f.newErrorGate()
+	// drop DNS requests with more than one question; this is
+	// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
+	if len(dnsMsg.Question) > 1 {
+		if errGate.stop(fmt.Errorf("%d questions present in request, expected 1", len(dnsMsg.Question))) {
+			return ri, errGate
+		}
+	}
+	if len(dnsMsg.Extra) > 0 {
+		if errGate.stop(errors.New("additional records present in request")) {
+			return ri, errGate
+		}
 	}
 
 	if ri.Opcode != dns.OpcodeQuery {
-		return types.RequestInfo{}, fmt.Errorf("question opcode %s is not QUERY", opcodeToString(ri.Opcode))
+		if errGate.stop(fmt.Errorf("question opcode %s is not QUERY", opcodeToString(ri.Opcode))) {
+			return ri, errGate
+		}
 	}
 	if ri.Class != dns.ClassINET {
-		return types.RequestInfo{}, fmt.Errorf("question class %s is not INET", classToString(ri.Class))
+		if errGate.stop(fmt.Errorf("question class %s is not INET", classToString(ri.Class))) {
+			return ri, errGate
+		}
 	}
 	if !slices.Contains(allowedRRTypes, ri.Type) {
-		return types.RequestInfo{}, fmt.Errorf("question type %s is not allowed", rrTypeToString(ri.Type))
+		if errGate.stop(fmt.Errorf("question type %s is not allowed", rrTypeToString(ri.Type))) {
+			return ri, errGate
+		}
 	}
 
 	ok, err := f.validateName(ri.Type, ri.Name)
 	if err != nil {
-		return types.RequestInfo{}, fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)
+		if errGate.stop(fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)) {
+			return ri, errGate
+		}
 	}
-	if !ok {
-		return types.RequestInfo{}, fmt.Errorf("domain name %q in question is not allowed", ri.Name)
+	if !ok && err == nil {
+		if errGate.stop(fmt.Errorf("domain name %q in question is not allowed", ri.Name)) {
+			return ri, errGate
+		}
 	}
 
-	return ri, nil
+	return ri, errGate.result()
 }
 
 func randomizeRequest(ri *types.RequestInfo, req *dns.Msg) {
@@ -652,24 +659,30 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 }
 
 func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
+	errGate := f.newErrorGate()
+
 	// confirm that the request and response ID and question matches
 	if err := f.compareReqResp(reqInfo, resp, udpUpstream); err != nil {
-		return nil, nil, nil, err
+		if errGate.stop(err) {
+			return nil, nil, nil, errGate
+		}
 	}
 
 	// allow DNS response if there are no answers
 	if len(resp.Answer) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, errGate.result()
 	}
 
 	// validate all DNS answer owner names before adding any
 	// IPs or domains any allowed lists
 	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateAnswers(reqInfo, resp)
 	if err != nil {
-		return nil, nil, nil, err
+		if errGate.stop(err) {
+			return nil, nil, nil, errGate
+		}
 	}
 
-	return ipv4ToAllow, ipv6ToAllow, allowedTargets, nil
+	return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate.result()
 }
 
 func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) error {
@@ -677,7 +690,7 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 		return errors.New("request and response IDs do not match")
 	}
 	if len(resp.Question) == 0 {
-		return errors.New("no questions in response")
+		return fmt.Errorf("%w: no questions in response", errMalformed)
 	}
 	if len(resp.Question) > 1 {
 		// drop DNS responses with more than one question; this is
@@ -689,7 +702,7 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	respQ := resp.Question[0]
 	respQHdr := respQ.Header()
 	if respQHdr == nil {
-		return errors.New("response question header is nil")
+		return fmt.Errorf("%w: response question header is nil", errMalformed)
 	}
 	qType := dns.RRToType(respQ)
 
@@ -717,23 +730,30 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	return nil
 }
 
-func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
-	ipv4ToAllow := make(map[netip.Addr]uint32)
-	ipv6ToAllow := make(map[netip.Addr]uint32)
-	allowedTargets := make(map[string]uint32)
+func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, allowedTargets map[string]uint32, err error) {
+	errGate := f.newErrorGate()
+	ipv4ToAllow = make(map[netip.Addr]uint32)
+	ipv6ToAllow = make(map[netip.Addr]uint32)
+	allowedTargets = make(map[string]uint32)
 
 	for _, a := range resp.Answer {
 		h := a.Header()
 		if h == nil {
-			return nil, nil, nil, errors.New("answer header is nil")
+			if errGate.stop(fmt.Errorf("%w: answer header is nil", errMalformed)) {
+				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+			}
 		}
 
 		if h.Class != reqInfo.Class {
-			return nil, nil, nil, fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqInfo.Class))
+			if errGate.stop(fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqInfo.Class))) {
+				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+			}
 		}
 		rrType := dns.RRToType(a)
 		if !slices.Contains(allowedRRTypes, rrType) {
-			return nil, nil, nil, fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(rrType))
+			if errGate.stop(fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(rrType))) {
+				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+			}
 		}
 
 		// if the owner name is a target from a previous allowed RR it's
@@ -741,10 +761,14 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (map[
 		if _, ok := allowedTargets[prepareDomainName(h.Name)]; !ok {
 			ok, err := f.validateName(rrType, h.Name)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(rrType), err)
+				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(rrType), err)) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 			if !ok {
-				return nil, nil, nil, fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(rrType))
+				if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(rrType))) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 		}
 
@@ -756,22 +780,32 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (map[
 		case *dns.A:
 			emptyTarget = true
 			if !answer.Addr.Is4() {
-				return nil, nil, nil, fmt.Errorf("IP address %s in A answer is not an IPv4 address", answer.Addr)
+				if errGate.stop(fmt.Errorf("IP address %s in A answer is not an IPv4 address", answer.Addr)) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
-				return nil, nil, nil, fmt.Errorf("IP address in A answer: %w", err)
+				if errGate.stop(fmt.Errorf("IP address in A answer: %w", err)) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 			ipv4ToAllow[answer.Addr] = f.clampTTL(answer.Hdr.TTL)
 		case *dns.AAAA:
 			emptyTarget = true
 			if !answer.Addr.Is6() {
-				return nil, nil, nil, fmt.Errorf("IP address %s in AAAA answer is not an IPv6 address", answer.Addr)
+				if errGate.stop(fmt.Errorf("IP address %s in AAAA answer is not an IPv6 address", answer.Addr)) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 			if answer.Addr.Is4In6() {
-				return nil, nil, nil, fmt.Errorf("IP address %s in AAAA answer is an IPv4-mapped IPv6 address", answer.Addr)
+				if errGate.stop(fmt.Errorf("IP address %s in AAAA answer is an IPv4-mapped IPv6 address", answer.Addr)) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
-				return nil, nil, nil, fmt.Errorf("IP address in AAAA answer: %w", err)
+				if errGate.stop(fmt.Errorf("IP address in AAAA answer: %w", err)) {
+					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+				}
 			}
 			ipv6ToAllow[answer.Addr] = f.clampTTL(answer.Hdr.TTL)
 		case *dns.CNAME:
@@ -797,15 +831,19 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (map[
 
 		ok, err := f.targetAllowed(target)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("validating target %q in answer of RR type %s: %w", target, rrTypeToString(rrType), err)
+			if errGate.stop(fmt.Errorf("validating target %q in answer of RR type %s: %w", target, rrTypeToString(rrType), err)) {
+				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+			}
 		}
-		if !ok {
-			return nil, nil, nil, fmt.Errorf("target domain name %q in answer is not allowed", target)
+		if !ok && err == nil {
+			if errGate.stop(fmt.Errorf("target domain name %q in answer is not allowed", target)) {
+				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
+			}
 		}
 		allowedTargets[prepareDomainName(target)] = ttl
 	}
 
-	return ipv4ToAllow, ipv6ToAllow, allowedTargets, nil
+	return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate.result()
 }
 
 func (f *filter) validateName(qtype uint16, name string) (bool, error) {

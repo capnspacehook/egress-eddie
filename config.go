@@ -30,12 +30,25 @@ const (
 )
 
 type Config struct {
-	TableName      string
-	ResolverIP     string
-	ResolveWithDoT bool
-	ResolveWithDoH bool
-	DoHURL         string
-	TLSServerName  string
+	// TableName is the name of the nftables table to search for or
+	// create sets in.
+	TableName string `toml:"tableName,omitempty"`
+	// ResolverIP is the IP address of the upstream DNS resolver to
+	// use. If unset, the system resolver(s) is used.
+	ResolverIP string `toml:"resolverIP,omitempty"`
+	// ResolveWithDoT enable DNS over TLS (DoT) for upstream DNS requests.
+	ResolveWithDoT bool `toml:"resolveWithDoT,omitempty"`
+	// ResolveWithDoH enable DNS over HTTPS (DoH) for upstream DNS
+	// requests.
+	ResolveWithDoH bool `toml:"resolveWithDoH,omitempty"`
+	// DoHURL is the URL of the DoH server to use. It must be set when
+	// ResolveWithDoH is true and must not contain a path.
+	DoHURL string `toml:"dohURL,omitempty"`
+	// TLSServerName is used to verify hostnames on returned TLS
+	// certificates when using DoT or DoH. It is not required but is
+	// strongly recommended as it allows for stronger authentication of
+	// the upstream resolver.
+	TLSServerName string `toml:"tlsServerName,omitempty"`
 
 	// MaxUpstreamRequests is the maximum number of forwarded requests
 	// to upstream resolvers that can be in-flight at once. If DoT or
@@ -46,41 +59,67 @@ type Config struct {
 	//
 	// If this unset, the default is used. If it is set to 0 a limit
 	// won't be set.
-	MaxUpstreamRequests *uint
+	MaxUpstreamRequests *uint `toml:"maxUpstreamRequests,omitempty"`
 
-	Filters []FilterOptions
+	Filters []FilterOptions `toml:"filters,omitempty"`
 
 	sender resolve.DNSSender
 }
 
 type FilterOptions struct {
-	Name       string
-	ListenPort uint16
+	Name       string `toml:"name,omitempty"`
+	ListenPort uint16 `toml:"listenPort,omitempty"`
 
-	AllowAllDomains  bool
-	MinTTL           time.Duration
-	MaxTTL           time.Duration
-	DisallowedAction string
+	// AllowAllDomains allows all domains and targets and adds all IPs
+	// in A and AAAA answers to the appropriate nftables sets. This can
+	// be useful when a service or daemon you want to filter needs to
+	// connect to arbitrary domains, but still shouldn't be allowed to
+	// connect to arbitrary IPs without resolving them first, and you
+	// also want to use Egress Eddie's DNS validation and stripping.
+	AllowAllDomains bool `toml:"allowAllDomains,omitempty"`
+	// MinTTL is the minimum TTL to allow for responses from upstream.
+	MinTTL *time.Duration `toml:"minTTL,omitempty"`
+	// MaxTTL is the maximum TTL to allow for responses from upstream.
+	MaxTTL *time.Duration `toml:"maxTTL,omitempty"`
+	// DisallowedAction is the action to be taken when a request from
+	// a client or response from upstream is disallowed. The possible
+	// actions are:
+	// - drop: drop the request
+	// - refuseRcode: return a response with a REFUSED rcode
+	// - nxdomainRcode: return a response with a NXDOMAIN rcode
+	//
+	// If this is unset, the default is to drop.
+	DisallowedAction string `toml:"disallowedAction,omitempty"`
 
 	// MaxInFlightRequests is the maximum number of forwarded requests
 	// to upstream resolvers that can be in-flight at once.
 	//
 	// If this unset, the default is used. If it is set to 0 a limit
 	// won't be set.
-	MaxInFlightRequests *uint
+	MaxInFlightRequests *uint `toml:"maxInFlightRequests,omitempty"`
 	// MaxTCPConnections is the maximum number of TCP connections that
 	// can be open at once.
 	//
 	// If this unset, the default is used. If it is set to 0 a limit
 	// won't be set.
-	MaxTCPConnections *uint
+	MaxTCPConnections *uint `toml:"maxTCPConnections,omitempty"`
 
-	AllowedDomains []string
-	AllowedTargets []string
+	// AllowedDomains is a list of domains that are allowed to be in
+	// requests and upstream responses.
+	AllowedDomains []string `toml:"allowedDomains,omitempty"`
+	// AllowedTargets is a list of targets that are allowed to be in
+	// requests and upstream responses. "Targets" in this context are
+	// what is in CNAME/SRV/HTTPS/SVCB answers.
+	AllowedTargets []string `toml:"allowedTargets,omitempty"`
 
-	AllowedAnswerCIDRs    []netip.Prefix
-	DisallowedAnswerCIDRs []netip.Prefix
+	// AllowedAnswerCIDRs is a list of IPv4/IPv6 CIDRs that are allowed
+	// to be in A/AAAA answers.
+	AllowedAnswerCIDRs []netip.Prefix `toml:"allowedAnswerCIDRs,omitempty"`
+	// DisallowedAnswerCIDRs is a list of IPv4/IPv6 CIDRs that are not
+	// allowed to be in A/AAAA answers.
+	DisallowedAnswerCIDRs []netip.Prefix `toml:"disallowedAnswerCIDRs,omitempty"`
 
+	// TODO: move these to another struct that embeds FilterOptions?
 	minTTLSecs uint32
 	maxTTLSecs uint32
 	action     disallowedAction
@@ -223,32 +262,32 @@ func checkConfig(config *Config) error {
 			return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, filterOpt.Name)
 		}
 
-		if filterOpt.MinTTL == 0 {
-			config.Filters[i].MinTTL = defaultMinTTL
+		if filterOpt.MinTTL == nil || *filterOpt.MinTTL == 0 {
+			config.Filters[i].MinTTL = new(defaultMinTTL)
 		} else {
-			if filterOpt.MinTTL < 0 {
+			if *filterOpt.MinTTL < 0 {
 				return fmt.Errorf(`filter %q: "minTTL" must be a positive duration`, filterOpt.Name)
 			}
-			if filterOpt.MinTTL < time.Second {
+			if *filterOpt.MinTTL < time.Second {
 				return fmt.Errorf(`filter %q: "minTTL" must be at least 1 second`, filterOpt.Name)
 			}
 		}
-		if filterOpt.MaxTTL == 0 {
-			config.Filters[i].MaxTTL = defaultMaxTTL
+		if filterOpt.MaxTTL == nil || *filterOpt.MaxTTL == 0 {
+			config.Filters[i].MaxTTL = new(defaultMaxTTL)
 		} else {
-			if filterOpt.MaxTTL < 0 {
+			if *filterOpt.MaxTTL < 0 {
 				return fmt.Errorf(`filter %q: "maxTTL" must be a positive duration`, filterOpt.Name)
 			}
-			if filterOpt.MaxTTL < time.Second {
+			if *filterOpt.MaxTTL < time.Second {
 				return fmt.Errorf(`filter %q: "maxTTL" must be at least 1 second`, filterOpt.Name)
 			}
 		}
-		if config.Filters[i].MinTTL > config.Filters[i].MaxTTL {
+		if *config.Filters[i].MinTTL > *config.Filters[i].MaxTTL {
 			return fmt.Errorf(`filter %q: "minTTL" must be less than or equal to "maxTTL"`, filterOpt.Name)
 		}
 
-		config.Filters[i].minTTLSecs = uint32(config.Filters[i].MinTTL / time.Second)
-		config.Filters[i].maxTTLSecs = uint32(config.Filters[i].MaxTTL / time.Second)
+		config.Filters[i].minTTLSecs = uint32(*config.Filters[i].MinTTL / time.Second)
+		config.Filters[i].maxTTLSecs = uint32(*config.Filters[i].MaxTTL / time.Second)
 
 		if filterOpt.DisallowedAction != "" {
 			switch strings.ToLower(filterOpt.DisallowedAction) {

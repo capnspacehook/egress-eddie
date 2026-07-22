@@ -1,9 +1,11 @@
 package egresseddie
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -165,5 +167,20 @@ func dropErrorFields(err error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Fiel
 }
 
 func dropReasonFields(reason error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
-	return append([]zap.Field{zap.String("reason", reason.Error())}, dnsFields(dnsMsg, fullDNSLogging)...)
+	var fields []zap.Field
+	if s, ok := errors.AsType[*errorGate](reason); ok {
+		// dedup errors, as there may be many duplicates
+		errs := s.Unwrap()
+		errStrs := make([]string, len(errs))
+		for i, err := range errs {
+			errStrs[i] = err.Error()
+		}
+		slices.Sort(errStrs)
+		errStrs = slices.Compact(errStrs)
+
+		fields = []zap.Field{zap.Strings("reasons", errStrs)}
+	} else {
+		fields = []zap.Field{zap.String("reason", reason.Error())}
+	}
+	return append(fields, dnsFields(dnsMsg, fullDNSLogging)...)
 }
