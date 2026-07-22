@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,15 +35,19 @@ const listPortSetName = "ee-listen-ports"
 
 // this must be kept up to date with the type switches in
 // validateDNSAnswers and handleAnswers
-var allowedRRTypes = []uint16{
-	dns.TypeA,
-	dns.TypeAAAA,
-	dns.TypeCNAME,
-	dns.TypeSRV,
-	dns.TypeHTTPS,
-	dns.TypeSVCB,
-	dns.TypeMX,
-}
+var (
+	allowedRRTypes = []uint16{
+		dns.TypeA,
+		dns.TypeAAAA,
+		dns.TypeCNAME,
+		dns.TypeSRV,
+		dns.TypeHTTPS,
+		dns.TypeSVCB,
+		dns.TypeMX,
+	}
+
+	globalRequestID atomic.Uint64
+)
 
 type dnsServer struct {
 	filter filter
@@ -420,7 +425,8 @@ func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Ms
 		f.logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
 		return
 	}
-	logger := f.logger.With(zap.Stringer("conn.src", dstAddr))
+	id := strconv.FormatUint(globalRequestID.Add(1), 36)
+	logger := f.logger.With(zap.String("id", id), zap.Stringer("conn.src", dstAddr))
 
 	f.handleRequest(ctx, logger, w, req)
 }
