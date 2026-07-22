@@ -135,9 +135,10 @@ func newStandardSender(resolverHost string, network, serverName string) (DNSSend
 	if network == "tls" {
 		ur.network = "tcp"
 		ur.client.TLSConfig = &tls.Config{
-			MinVersion: tls.VersionTLS13,
-			NextProtos: dns.NextProtos,
-			ServerName: serverName,
+			MinVersion:         tls.VersionTLS13,
+			NextProtos:         dns.NextProtos,
+			ServerName:         serverName,
+			ClientSessionCache: tls.NewLRUClientSessionCache(0),
 		}
 		port = "853"
 	}
@@ -236,9 +237,10 @@ func NewDoHSender(resolverURL, serverName string) (DNSSender, error) {
 				return dialer.DialContext(ctx, "tcp", addr.String())
 			},
 			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS13,
-				NextProtos: dnshttp.NextProtos,
-				ServerName: serverName,
+				MinVersion:         tls.VersionTLS13,
+				NextProtos:         dnshttp.NextProtos,
+				ServerName:         serverName,
+				ClientSessionCache: tls.NewLRUClientSessionCache(0),
 			},
 			ForceAttemptHTTP2: true,
 		},

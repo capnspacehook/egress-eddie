@@ -173,7 +173,7 @@ func main() {
 
 	err = egresseddie.ListenAndFilter(ctx, logger, config, *permissiveMode, *logFullDNSPackets)
 	if err != nil {
-		logger.Fatal("starting filters", zap.Error(err))
+		os.Exit(1)
 	}
 }
 

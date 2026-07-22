@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -97,6 +98,7 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 			if err != nil {
 				return err
 			}
+			dotSender = resolve.NewSingleFlightSender(dotSender)
 			udpSender = dotSender
 			tcpSender = dotSender
 		} else if config.ResolveWithDoH {
@@ -142,11 +144,8 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 	}
 
 	logger.Info("started filtering")
-	// any errors will be logged by the server goroutines so we don't
-	// need to return them to the caller who will also log them
-	_ = group.Wait()
 
-	return nil
+	return group.Wait()
 }
 
 func createServer(logger *zap.Logger, opts *FilterOptions, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*dnsServer, error) {
@@ -426,8 +425,9 @@ func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	if err != nil {
 		return nil, serveFailError(err)
 	}
+	logger.Debug("received response", dnsFields(resp, f.fullDNSLogging)...)
 
-	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateResponse(ri, resp)
+	ipv4ToAllow, ipv6ToAllow, allowedTargets, err := f.validateResponse(ri, resp, udpUpstream)
 	if err != nil {
 		return resp, disallowedError(err)
 	}
@@ -462,6 +462,9 @@ func (f *filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) {
 	}
 	if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
 		return types.RequestInfo{}, errors.New("response sent as request")
+	}
+	if len(dnsMsg.Extra) > 0 {
+		return types.RequestInfo{}, errors.New("additional records present in request")
 	}
 
 	ri, err := types.NewRequestInfo(dnsMsg)
@@ -543,9 +546,9 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	return nil
 }
 
-func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
+func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
 	// confirm that the request and response ID and question matches
-	if err := f.compareReqResp(reqInfo, resp); err != nil {
+	if err := f.compareReqResp(reqInfo, resp, udpUpstream); err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -564,7 +567,7 @@ func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg) (map
 	return ipv4ToAllow, ipv6ToAllow, allowedTargets, nil
 }
 
-func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg) error {
+func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) error {
 	if reqInfo.ID != resp.ID {
 		return errors.New("request and response IDs do not match")
 	}
@@ -591,8 +594,19 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg) error 
 		return fmt.Errorf("request and response question opcodes do not match: %s != %s", opcodeToString(reqInfo.Opcode), opcodeToString(resp.Opcode))
 	} else if reqInfo.Class != respQHdr.Class {
 		return fmt.Errorf("request and response question classes do not match: %s != %s", classToString(reqInfo.Class), classToString(respQHdr.Class))
-	} else if reqInfo.Name != respQHdr.Name {
-		return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
+	}
+
+	// if we sent the response upstream over UDP the case was randomized
+	// in the question name and we want to match exactly; otherwise the
+	// case must be matched case insensitively
+	if udpUpstream {
+		if reqInfo.Name != respQHdr.Name {
+			return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
+		}
+	} else {
+		if !strings.EqualFold(reqInfo.Name, respQHdr.Name) {
+			return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
+		}
 	}
 
 	return nil
@@ -785,6 +799,7 @@ func (f *filter) clampTTL(secs uint32) uint32 {
 
 // handleAnswers allows IPs and domains in answers of a DNS response;
 // this should not be called until the DNS response is fully validated.
+// TODO: add matched domains in comments
 func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, allowedTargets map[string]uint32) error {
 	if len(ipv4ToAllow) == 0 && len(ipv6ToAllow) == 0 {
 		f.addAllowedTargets(allowedTargets)
@@ -864,6 +879,7 @@ func (f *filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 	// strip additional records, they aren't required and could be used
 	// as a covert channel
 	resp.Extra = resp.Extra[:0]
+	resp.Pseudo = resp.Pseudo[:0]
 
 	if resp.Rcode == dns.RcodeSuccess {
 		// if the response is successful no authority records are

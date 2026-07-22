@@ -238,11 +238,18 @@ table inet egress-eddie {
 			globalConfig: "",
 		},
 		{
+			name: "dot",
+			globalConfig: `
+resolveWithDoT = true
+resolverIP = "1.1.1.1"
+tlsServerName = "one.one.one.one"`,
+		},
+		{
 			name: "doh",
 			globalConfig: `
 resolveWithDoH = true
 dohURL = "https://1.1.1.1"
-dohServerName = "one.one.one.one"`,
+tlsServerName = "one.one.one.one"`,
 		},
 	}
 

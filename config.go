@@ -119,17 +119,24 @@ func checkConfig(config *Config) error {
 	}
 	if !config.ResolveWithDoT && !config.ResolveWithDoH {
 		if config.DoHURL != "" {
-			return errors.New(`"resolveWithDoH" must be set when "dohURL" is set`)
+			return errors.New(`"dohURL" must only be set when "resolveWithDoH" is true`)
 		} else if config.TLSServerName != "" {
 			return errors.New(`"resolveWithDoT" or "resolveWithDoH" must be set when "tlsServerName" is set`)
 		}
+	} else if config.ResolveWithDoT {
+		if config.ResolverIP == "" {
+			return errors.New(`"resolverIP" must be set when "resolveWithDoT" is true`)
+		}
+		if config.DoHURL != "" {
+			return errors.New(`"dohURL" must only be set when "resolveWithDoH" is true`)
+		}
 	} else if config.ResolveWithDoH {
 		if config.ResolverIP != "" {
-			return errors.New(`"resolverIP" must not be set when "resolveWithDoH" is set`)
+			return errors.New(`"resolverIP" must not be set when "resolveWithDoH" is true`)
 		}
 
 		if config.DoHURL == "" {
-			return errors.New(`"dohURL" must be set when "resolveWithDoH" is set`)
+			return errors.New(`"dohURL" must be set when "resolveWithDoH" is true`)
 		}
 		dohURL, err := url.Parse(config.DoHURL)
 		if err != nil {
@@ -177,17 +184,25 @@ func checkConfig(config *Config) error {
 			return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, filterOpt.Name)
 		}
 
-		if filterOpt.MinTTL < 0 {
-			return fmt.Errorf(`filter %q: "minTTL" must be a positive duration`, filterOpt.Name)
-		}
-		if filterOpt.MaxTTL < 0 {
-			return fmt.Errorf(`filter %q: "maxTTL" must be a positive duration`, filterOpt.Name)
-		}
 		if filterOpt.MinTTL == 0 {
 			config.Filters[i].MinTTL = defaultMinTTL
+		} else {
+			if filterOpt.MinTTL < 0 {
+				return fmt.Errorf(`filter %q: "minTTL" must be a positive duration`, filterOpt.Name)
+			}
+			if filterOpt.MinTTL < time.Second {
+				return fmt.Errorf(`filter %q: "minTTL" must be at least 1 second`, filterOpt.Name)
+			}
 		}
 		if filterOpt.MaxTTL == 0 {
 			config.Filters[i].MaxTTL = defaultMaxTTL
+		} else {
+			if filterOpt.MaxTTL < 0 {
+				return fmt.Errorf(`filter %q: "maxTTL" must be a positive duration`, filterOpt.Name)
+			}
+			if filterOpt.MaxTTL < time.Second {
+				return fmt.Errorf(`filter %q: "maxTTL" must be at least 1 second`, filterOpt.Name)
+			}
 		}
 		if config.Filters[i].MinTTL > config.Filters[i].MaxTTL {
 			return fmt.Errorf(`filter %q: "minTTL" must be less than or equal to "maxTTL"`, filterOpt.Name)
