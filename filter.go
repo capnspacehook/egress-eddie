@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -20,7 +21,9 @@ import (
 	"codeberg.org/miekg/dns/pkg/pool"
 	"github.com/google/nftables"
 	"go.uber.org/zap"
+	"golang.org/x/net/netutil"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/capnspacehook/egress-eddie/resolve"
 	"github.com/capnspacehook/egress-eddie/timedcache"
@@ -55,6 +58,8 @@ type filter struct {
 	fullDNSLogging bool
 	logger         *zap.Logger
 
+	sem *semaphore.Weighted
+
 	ipv4Set *nftables.Set
 	ipv6Set *nftables.Set
 
@@ -67,6 +72,10 @@ type filter struct {
 type filterError struct {
 	serveFail bool
 	error
+}
+
+func (f filterError) Unwrap() error {
+	return f.error
 }
 
 func serveFailError(err error) filterError {
@@ -108,6 +117,9 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 			if err != nil {
 				return err
 			}
+			dotSender = resolve.NewSemaphoreSender(dotSender, *config.MaxUpstreamRequests)
+			// group semantically equivalent together to prevent spurious
+			// TLS handshakes and round trips
 			dotSender = resolve.NewSingleFlightSender(dotSender)
 			udpSender = dotSender
 			tcpSender = dotSender
@@ -116,6 +128,7 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 			if err != nil {
 				return err
 			}
+			dohSender = resolve.NewSemaphoreSender(dohSender, *config.MaxUpstreamRequests)
 			udpSender = dohSender
 			tcpSender = dohSender
 		} else {
@@ -124,10 +137,19 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 			if err != nil {
 				return err
 			}
+			// assign separate semaphores for UDP and TCP senders to
+			// prevent port exhaustion for their respective protocols
+			udpSender = resolve.NewSemaphoreSender(udpSender, *config.MaxUpstreamRequests)
+			tcpSender = resolve.NewSemaphoreSender(tcpSender, *config.MaxUpstreamRequests)
 		}
 	}
 
 	servers := make([]*dnsServer, 0, len(config.Filters))
+	defer func() {
+		for _, srv := range servers {
+			srv.close()
+		}
+	}()
 	for _, opts := range config.Filters {
 		srv, err := createServer(logger, &opts, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
 		if err != nil {
@@ -135,11 +157,6 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 		}
 		servers = append(servers, srv)
 	}
-	defer func() {
-		for _, srv := range servers {
-			srv.close()
-		}
-	}()
 
 	group, ctx := errgroup.WithContext(ctx)
 	for _, srv := range servers {
@@ -180,6 +197,9 @@ func createServer(logger *zap.Logger, opts *FilterOptions, table *nftables.Table
 		tcpSender:      tcpSender,
 		allowedTargets: timedcache.New[string, struct{}](filterLogger),
 	}
+	if *opts.MaxInFlightRequests > 0 {
+		f.sem = semaphore.NewWeighted(int64(*opts.MaxInFlightRequests))
+	}
 
 	var allowedIPv4Prefixes []netip.Prefix
 	var allowedIPv6Prefixes []netip.Prefix
@@ -212,11 +232,14 @@ func createServer(logger *zap.Logger, opts *FilterOptions, table *nftables.Table
 		filter: f,
 	}
 
-	srv.udpSrv = f.newServer(opts.ListenPort)
-	srv.udpSrv.Net = "udp"
-
-	srv.tcpSrv = f.newServer(opts.ListenPort)
-	srv.tcpSrv.Net = "tcp"
+	srv.udpSrv, err = f.newServer(opts.ListenPort, "udp", 0)
+	if err != nil {
+		return nil, err
+	}
+	srv.tcpSrv, err = f.newServer(opts.ListenPort, "tcp", *f.opts.MaxTCPConnections)
+	if err != nil {
+		return nil, err
+	}
 
 	return &srv, nil
 }
@@ -225,17 +248,27 @@ func (d *dnsServer) close() {
 	d.filter.allowedTargets.Stop()
 }
 
-func (f *filter) newServer(listenPort uint16) *dns.Server {
+func (f *filter) newServer(listenPort uint16, network string, maxTCPConns uint) (*dns.Server, error) {
 	srv := dns.NewServer()
 	srv.Addr = ":" + strconv.FormatUint(uint64(listenPort), 10)
+	srv.Net = network
 	srv.UDPSize = dns.DefaultMsgSize
 	srv.MsgPool = pool.New(srv.UDPSize)
+
+	// Limit the number of TCP connections if configured
+	if network == "tcp" && maxTCPConns > 0 {
+		l, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			return nil, fmt.Errorf("creating TCP listener: %w", err)
+		}
+		srv.Listener = netutil.LimitListener(l, int(maxTCPConns))
+	}
 
 	srv.MsgInvalidFunc = f.handleInvalidMsg
 	srv.MsgAcceptFunc = f.handleMsgAccept
 	srv.Handler = f
 
-	return srv
+	return srv, nil
 }
 
 func serve(ctx context.Context, logger *zap.Logger, srv *dns.Server) error {
@@ -406,6 +439,13 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 				} else {
 					logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
 				}
+				if errors.Is(err, types.ErrLimitReached) {
+					// if we've reached a limit don't return a SRVFAIL
+					// which will likely cause the client to immediately
+					// retry, exacerbating things
+					return
+				}
+
 				// if this an error on our part let the client know
 				rcode = dns.RcodeServerFailure
 			} else {
@@ -444,6 +484,13 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 }
 
 func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, err error) {
+	if f.sem != nil {
+		if !f.sem.TryAcquire(1) {
+			return nil, serveFailError(types.ErrLimitReached)
+		}
+		defer f.sem.Release(1)
+	}
+
 	ri, err := f.validateRequest(req)
 	if err != nil {
 		return nil, disallowedError(err)

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,13 +18,14 @@ import (
 	"codeberg.org/miekg/dns/dnsconf"
 	"codeberg.org/miekg/dns/dnshttp"
 	"github.com/capnspacehook/singleflight-generic"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sys/unix"
 
 	"github.com/capnspacehook/egress-eddie/types"
 )
 
 const (
-	DNSQueryTimeout = 20 * time.Second
+	DNSQueryTimeout = 10 * time.Second
 
 	resolvConfPath = "/etc/resolv.conf"
 	numRetries     = 2
@@ -32,9 +34,40 @@ const (
 // DNSSender sends DNS requests and returns DNS responses.
 type DNSSender interface {
 	// SendRequest sends a DNS request and returns the response.
-	SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error)
+	SendRequest(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error)
 	// TransportType returns the network protocol used to send DNS requests.
 	TransportType() string
+}
+
+type semaphoreSender struct {
+	sem    *semaphore.Weighted
+	sender DNSSender
+}
+
+// NewSemaphoreSender returns a [DNSSender] that is limited by a
+// semaphore. If weight is 0, the sender is returned unmodified.
+func NewSemaphoreSender(sender DNSSender, weight uint) DNSSender {
+	if weight == 0 {
+		return sender
+	}
+
+	return &semaphoreSender{
+		sem:    semaphore.NewWeighted(int64(weight)),
+		sender: sender,
+	}
+}
+
+func (s *semaphoreSender) SendRequest(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
+	if !s.sem.TryAcquire(1) {
+		return nil, types.ErrLimitReached
+	}
+	defer s.sem.Release(1)
+
+	return s.sender.SendRequest(ctx, req)
+}
+
+func (s *semaphoreSender) TransportType() string {
+	return s.sender.TransportType()
 }
 
 type singleFlightSender struct {
@@ -53,17 +86,18 @@ func NewSingleFlightSender(sender DNSSender) DNSSender {
 	}
 }
 
-func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (dnsResp *dns.Msg, err error) {
-	ri, err := types.NewRequestInfo(dnsReq)
+func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
+	ri, err := types.NewRequestInfo(req)
 	if err != nil {
 		return nil, err
 	}
-	// clear the ID so semantically equivalent requests are grouped
-	// together
+	// clear the ID and lowercase the qname so semantically equivalent
+	// requests are grouped together
 	ri.ID = 0
+	ri.Name = strings.ToLower(req.Question[0].Header().Name)
 
 	respMsg, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {
-		return s.sender.SendRequest(ctx, dnsReq)
+		return s.sender.SendRequest(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -74,9 +108,10 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (
 	}
 
 	// copy the response message to avoid callers causing races and
-	// set the ID to match the request
+	// set the ID and qname to match the request
 	respCopy := respMsg.Copy()
-	respCopy.ID = dnsReq.ID
+	respCopy.ID = req.ID
+	respCopy.Question[0].Header().Name = req.Question[0].Header().Name
 
 	return respCopy, nil
 }
@@ -114,22 +149,7 @@ func newStandardSender(resolverHost string, network, serverName string) (DNSSend
 		network: network,
 		client:  dns.NewClient(),
 	}
-	ur.client.Dialer = &net.Dialer{
-		// matches miekg/dns's default transport settings
-		Timeout:   5 * time.Second,
-		KeepAlive: 3 * time.Second,
-		// TODO: make configurable
-		Control: func(_, _ string, c syscall.RawConn) error {
-			var sockErr error
-			err := c.Control(func(fd uintptr) {
-				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0xee)
-			})
-			if err != nil {
-				return err
-			}
-			return sockErr
-		},
-	}
+	ur.client.Dialer = newDialer()
 
 	port := "53"
 	if network == "tls" {
@@ -213,23 +233,7 @@ func NewDoHSender(resolverURL, serverName string) (DNSSender, error) {
 	}
 	addr := netip.AddrPortFrom(ip, uint16(port))
 
-	dialer := &net.Dialer{
-		// matches miekg/dns's default transport settings
-		Timeout:   5 * time.Second,
-		KeepAlive: 3 * time.Second,
-		// TODO: make configurable
-		Control: func(network, address string, c syscall.RawConn) error {
-			var sockErr error
-			err := c.Control(func(fd uintptr) {
-				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0xee)
-			})
-			if err != nil {
-				return err
-			}
-			return sockErr
-		},
-	}
-
+	dialer := newDialer()
 	c := http.Client{
 		Transport: &http.Transport{
 			// ensure the IP is dialed directly
@@ -257,10 +261,10 @@ func NewDoHSender(resolverURL, serverName string) (DNSSender, error) {
 	}, nil
 }
 
-func (d *dohSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (*dns.Msg, error) {
-	id := dnsReq.ID
+func (d *dohSender) SendRequest(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	id := req.ID
 
-	httpReq, err := dnshttp.NewRequest("GET", d.resolverURL, dnsReq)
+	httpReq, err := dnshttp.NewRequest("GET", d.resolverURL, req)
 	if err != nil {
 		return nil, fmt.Errorf("creating DoH request: %w", err)
 	}
@@ -275,19 +279,38 @@ func (d *dohSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (*dns.Msg,
 		return nil, fmt.Errorf("DoH request failed with status code %d", httpResp.StatusCode)
 	}
 
-	dnsResp, err := dnshttp.Response(httpResp)
+	resp, err := dnshttp.Response(httpResp)
 	if err != nil {
 		return nil, fmt.Errorf("reading DoH response: %w", err)
 	}
 
 	// dnshttp.NewRequest sets the message ID to zero, so we need to
 	// set it back and make the response match the original request ID
-	dnsReq.ID = id
-	dnsResp.ID = id
+	req.ID = id
+	resp.ID = id
 
-	return dnsResp, nil
+	return resp, nil
 }
 
 func (d *dohSender) TransportType() string {
 	return "https"
+}
+
+func newDialer() *net.Dialer {
+	return &net.Dialer{
+		// matches miekg/dns's default transport settings
+		Timeout:   5 * time.Second,
+		KeepAlive: 3 * time.Second,
+		// TODO: make configurable
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(fd uintptr) {
+				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, 0xee)
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
 }

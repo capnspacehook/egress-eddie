@@ -6,6 +6,8 @@ import (
 	"codeberg.org/miekg/dns"
 )
 
+var ErrLimitReached = errors.New("too many in-flight requests")
+
 // RequestInfo is the base information from a DNS question in a request
 // that is used to check that a DNS response has a matching question.
 type RequestInfo struct {

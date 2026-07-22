@@ -21,6 +21,10 @@ import (
 const (
 	globTokens = `*?[]{}\`
 
+	defaultUpstreamRequests uint = 8192
+	defaultInFlightRequests uint = 256
+	defaultTCPConns         uint = 32
+
 	defaultMinTTL = 30 * time.Second
 	defaultMaxTTL = 24 * time.Hour
 )
@@ -33,18 +37,43 @@ type Config struct {
 	DoHURL         string
 	TLSServerName  string
 
+	// MaxUpstreamRequests is the maximum number of forwarded requests
+	// to upstream resolvers that can be in-flight at once. If DoT or
+	// DoH is enabled this is the maximum number of requests handled
+	// both by the UDP and TCP servers. Otherwise this the maximum for
+	// the respective server; the UDP and TCP servers will have independent
+	// limits.
+	//
+	// If this unset, the default is used. If it is set to 0 a limit
+	// won't be set.
+	MaxUpstreamRequests *uint
+
 	Filters []FilterOptions
 
 	sender resolve.DNSSender
 }
 
 type FilterOptions struct {
-	Name             string
-	ListenPort       uint16
+	Name       string
+	ListenPort uint16
+
 	AllowAllDomains  bool
 	MinTTL           time.Duration
 	MaxTTL           time.Duration
 	DisallowedAction string
+
+	// MaxInFlightRequests is the maximum number of forwarded requests
+	// to upstream resolvers that can be in-flight at once.
+	//
+	// If this unset, the default is used. If it is set to 0 a limit
+	// won't be set.
+	MaxInFlightRequests *uint
+	// MaxTCPConnections is the maximum number of TCP connections that
+	// can be open at once.
+	//
+	// If this unset, the default is used. If it is set to 0 a limit
+	// won't be set.
+	MaxTCPConnections *uint
 
 	AllowedDomains []string
 	AllowedTargets []string
@@ -162,6 +191,10 @@ func checkConfig(config *Config) error {
 		}
 	}
 
+	if config.MaxUpstreamRequests == nil {
+		config.MaxUpstreamRequests = new(defaultUpstreamRequests)
+	}
+
 	var (
 		filterNames  = make(map[string]int)
 		filterQueues = make(map[uint16]string)
@@ -175,6 +208,12 @@ func checkConfig(config *Config) error {
 
 		if filterOpt.ListenPort == 0 {
 			return fmt.Errorf(`filter %q: "listenPort" must be set`, filterOpt.Name)
+		}
+		if filterOpt.MaxInFlightRequests == nil {
+			config.Filters[i].MaxInFlightRequests = new(defaultInFlightRequests)
+		}
+		if filterOpt.MaxTCPConnections == nil {
+			config.Filters[i].MaxTCPConnections = new(defaultTCPConns)
 		}
 
 		if len(filterOpt.AllowedDomains) == 0 && !filterOpt.AllowAllDomains {

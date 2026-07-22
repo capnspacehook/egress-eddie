@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
 )
 
 type blockingSender struct {
@@ -41,7 +42,8 @@ func TestSingleFlightSenderRace(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 100 {
 			wg.Go(func() {
-				req := dns.NewMsg("foo", dns.TypeA)
+				req := dns.NewMsg("very.important.domain", dns.TypeA)
+				req.Question[0].Header().Name = dnsutil.Randomize(req.Question[0].Header().Name)
 				resp, err := sender.SendRequest(ctx, req)
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
@@ -54,6 +56,9 @@ func TestSingleFlightSenderRace(t *testing.T) {
 
 				if resp.ID != req.ID {
 					t.Errorf("response ID mismatch: want %d got %d", req.ID, resp.ID)
+				}
+				if resp.Question[0].Header().Name != req.Question[0].Header().Name {
+					t.Errorf("response qname mismatch: want %s got %s", req.Question[0].Header().Name, resp.Question[0].Header().Name)
 				}
 
 				err = resp.Pack()
