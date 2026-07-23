@@ -492,7 +492,6 @@ func (f *filter) finalError(errGate *errorGate) error {
 	return nil
 }
 
-// TODO: handle permissive mode
 func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
 	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
 	if err != nil {
@@ -500,7 +499,7 @@ func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Ms
 		f.logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
 		return
 	}
-	id := strconv.FormatUint(globalRequestID.Add(1), 36)
+	id := strconv.FormatUint(globalRequestID.Add(1), 16)
 	logger := f.logger.With(zap.String("id", id), zap.Stringer("conn.src", dstAddr))
 
 	f.handleRequest(ctx, logger, w, req)

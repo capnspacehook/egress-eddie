@@ -139,7 +139,7 @@ func FuzzHandler(f *testing.F) {
 		}
 
 		// if the request was never forwarded upstream we should never
-		// recieve a successful response
+		// receive a successful response
 		if !sender.called && sentResp.Rcode == dns.RcodeSuccess {
 			t.Fatal("unexpected success response sent without upstream hit")
 		}

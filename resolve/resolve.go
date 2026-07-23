@@ -138,6 +138,7 @@ func NewUDPTCPSenders(resolverHost string) (DNSSender, DNSSender, error) {
 
 	// copy the UDP sender and change the network to avoid the duplicate
 	// setup logic for the TCP sender
+	//nolint:forcetypeassert
 	tcpSender := *udpSender.(*standardSender)
 	tcpSender.network = "tcp"
 	return udpSender, &tcpSender, nil

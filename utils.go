@@ -119,7 +119,7 @@ func dropErrorFields(err error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Fiel
 }
 
 func dropReasonFields(reason error, dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
-	var fields []zap.Field
+	fields := make([]zap.Field, 0, 2)
 	if s, ok := errors.AsType[*errorGate](reason); ok {
 		// dedup errors, as there may be many duplicates
 		errs := s.Unwrap()
