@@ -63,8 +63,7 @@ type filter struct {
 
 	sem *semaphore.Weighted
 
-	ipv4Set *nftables.Set
-	ipv6Set *nftables.Set
+	enforcer enforcer
 
 	udpSender      resolve.DNSSender
 	tcpSender      resolve.DNSSender
@@ -72,30 +71,93 @@ type filter struct {
 	allowedTargets *timedcache.TimedCache[string, struct{}]
 }
 
-func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
+type enforcer interface {
+	// addIPs allows the given IPv4 and IPv6 addresses with a timeout.
+	addIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error
+}
+
+type nftEnforcer struct {
+	ipv4Set *nftables.Set
+	ipv6Set *nftables.Set
+}
+
+func newNFTEnforcer(table *nftables.Table, filterName string) (*nftEnforcer, error) {
+	v4Set, err := findOrCreateSet(table, filterName, false)
+	if err != nil {
+		return nil, err
+	}
+	v6Set, err := findOrCreateSet(table, filterName, true)
+	if err != nil {
+		return nil, err
+	}
+
+	return &nftEnforcer{
+		ipv4Set: v4Set,
+		ipv6Set: v6Set,
+	}, nil
+}
+
+func (e *nftEnforcer) addIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error {
+	ipv4Elems := make([]nftables.SetElement, 0, len(ipv4ToAllow))
+	for ip, ttl := range ipv4ToAllow {
+		if ttl == 0 {
+			return fmt.Errorf("IPv4 address %s has a zero TTL", ip)
+		}
+
+		ipv4Elems = append(ipv4Elems, nftables.SetElement{
+			Key:     ip.AsSlice(),
+			Timeout: time.Duration(ttl) * time.Second,
+		})
+		logger.Debug("adding IPv4 addr", zap.Stringer("ip", ip), zap.Duration("ttl", time.Duration(ttl)*time.Second))
+	}
+	ipv6Elems := make([]nftables.SetElement, 0, len(ipv6ToAllow))
+	for ip, ttl := range ipv6ToAllow {
+		if ttl == 0 {
+			return fmt.Errorf("IPv4 address %s has a zero TTL", ip)
+		}
+
+		ipv6Elems = append(ipv6Elems, nftables.SetElement{
+			Key:     ip.AsSlice(),
+			Timeout: time.Duration(ttl) * time.Second,
+		})
+		logger.Debug("adding IPv6 addr", zap.Stringer("ip", ip), zap.Duration("ttl", time.Duration(ttl)*time.Second))
+	}
+
 	nft, err := nftables.New()
 	if err != nil {
 		return fmt.Errorf("creating nftables connection: %w", err)
 	}
-	table, err := nft.ListTableOfFamily(config.TableName, nftables.TableFamilyINet)
-	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
-			return fmt.Errorf("specified nftables table %q does not exist", config.TableName)
-		}
-		return fmt.Errorf("finding nftables inet table %q: %w", config.TableName, err)
+	if err := nft.SetAddElements(e.ipv4Set, ipv4Elems); err != nil {
+		return fmt.Errorf("creating IPv4 elements: %w", err)
+	}
+	if err := nft.SetAddElements(e.ipv6Set, ipv6Elems); err != nil {
+		return fmt.Errorf("creating IPv6 elements: %w", err)
+	}
+	if err := nft.Flush(); err != nil {
+		return fmt.Errorf("setting nftables set elements: %w", err)
 	}
 
-	if err := createPortSet(config, nft, table); err != nil {
+	return nil
+}
+
+func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
+	servers, err := createServers(logger, config, permissiveMode, fullDNSLogging)
+	if err != nil {
 		return err
 	}
+	defer closeServers(servers)
 
+	return serveAll(ctx, logger, servers)
+}
+
+func createServers(logger *zap.Logger, config *Config, permissiveMode, fullDNSLogging bool) ([]*dnsServer, error) {
 	udpSender := config.sender
 	tcpSender := config.sender
 	if config.sender == nil {
 		if config.ResolveWithDoT {
 			dotSender, err := resolve.NewDoTSender(config.ResolverIP, config.TLSServerName)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			dotSender = resolve.NewSemaphoreSender(dotSender, *config.MaxUpstreamRequests)
 			// group semantically equivalent together to prevent spurious
@@ -106,7 +168,7 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 		} else if config.ResolveWithDoH {
 			dohSender, err := resolve.NewDoHSender(config.DoHURL, config.TLSServerName)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			dohSender = resolve.NewSemaphoreSender(dohSender, *config.MaxUpstreamRequests)
 			udpSender = dohSender
@@ -115,7 +177,7 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 			var err error
 			udpSender, tcpSender, err = resolve.NewUDPTCPSenders(config.ResolverIP)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			// assign separate semaphores for UDP and TCP senders to
 			// prevent port exhaustion for their respective protocols
@@ -124,20 +186,48 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 		}
 	}
 
-	servers := make([]*dnsServer, 0, len(config.Filters))
-	defer func() {
-		for _, srv := range servers {
-			srv.close()
-		}
-	}()
-	for _, opts := range config.Filters {
-		srv, err := createServer(logger, &opts, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
+	// build the enforcer factory, skipping all real nftables setup when a
+	// creator was injected
+	newEnforcer := config.enforcerCreator
+	if newEnforcer == nil {
+		nft, err := nftables.New()
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("creating nftables connection: %w", err)
+		}
+		table, err := nft.ListTableOfFamily(config.TableName, nftables.TableFamilyINet)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				return nil, fmt.Errorf("specified nftables table %q does not exist", config.TableName)
+			}
+			return nil, fmt.Errorf("finding nftables inet table %q: %w", config.TableName, err)
+		}
+		if err := createPortSet(config, nft, table); err != nil {
+			return nil, err
+		}
+		newEnforcer = func(opts *FilterOptions) (enforcer, error) {
+			return newNFTEnforcer(table, opts.Name)
+		}
+	}
+
+	servers := make([]*dnsServer, 0, len(config.Filters))
+	for _, opts := range config.Filters {
+		enf, err := newEnforcer(&opts)
+		if err != nil {
+			closeServers(servers)
+			return nil, err
+		}
+		srv, err := createServer(logger, &opts, enf, permissiveMode, fullDNSLogging, udpSender, tcpSender)
+		if err != nil {
+			closeServers(servers)
+			return nil, err
 		}
 		servers = append(servers, srv)
 	}
 
+	return servers, nil
+}
+
+func serveAll(ctx context.Context, logger *zap.Logger, servers []*dnsServer) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for _, srv := range servers {
 		udpLogger := srv.filter.logger.With(zap.String("proto", "udp"))
@@ -155,24 +245,20 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 	return group.Wait()
 }
 
-func createServer(logger *zap.Logger, opts *FilterOptions, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*dnsServer, error) {
-	v4Set, err := findOrCreateSet(table, opts.Name, false)
-	if err != nil {
-		return nil, err
+func closeServers(servers []*dnsServer) {
+	for _, srv := range servers {
+		srv.close()
 	}
-	v6Set, err := findOrCreateSet(table, opts.Name, true)
-	if err != nil {
-		return nil, err
-	}
+}
 
+func createServer(logger *zap.Logger, opts *FilterOptions, enf enforcer, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*dnsServer, error) {
 	filterLogger := logger.With(zap.String("filter.name", opts.Name))
 	f := filter{
 		opts:           opts,
 		permissiveMode: permissiveMode,
 		fullDNSLogging: fullDNSLogging,
 		logger:         filterLogger,
-		ipv4Set:        v4Set,
-		ipv6Set:        v6Set,
+		enforcer:       enf,
 		udpSender:      udpSender,
 		tcpSender:      tcpSender,
 		allowedTargets: timedcache.New[string, struct{}](filterLogger),
@@ -212,6 +298,7 @@ func createServer(logger *zap.Logger, opts *FilterOptions, table *nftables.Table
 		filter: f,
 	}
 
+	var err error
 	srv.udpSrv, err = f.newServer(opts.ListenPort, "udp", 0)
 	if err != nil {
 		return nil, err
@@ -949,35 +1036,8 @@ func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, a
 		return nil
 	}
 
-	ipv4Elems := make([]nftables.SetElement, 0, len(ipv4ToAllow))
-	for ip, ttl := range ipv4ToAllow {
-		ipv4Elems = append(ipv4Elems, nftables.SetElement{
-			Key:     ip.AsSlice(),
-			Timeout: time.Duration(ttl) * time.Second,
-		})
-		f.logger.Debug("adding IPv4 addr", zap.Stringer("ip", ip), zap.Duration("ttl", time.Duration(ttl)*time.Second))
-	}
-	ipv6Elems := make([]nftables.SetElement, 0, len(ipv6ToAllow))
-	for ip, ttl := range ipv6ToAllow {
-		ipv6Elems = append(ipv6Elems, nftables.SetElement{
-			Key:     ip.AsSlice(),
-			Timeout: time.Duration(ttl) * time.Second,
-		})
-		f.logger.Debug("adding IPv6 addr", zap.Stringer("ip", ip), zap.Duration("ttl", time.Duration(ttl)*time.Second))
-	}
-
-	nft, err := nftables.New()
-	if err != nil {
-		return fmt.Errorf("creating nftables connection: %w", err)
-	}
-	if err := nft.SetAddElements(f.ipv4Set, ipv4Elems); err != nil {
-		return fmt.Errorf("creating IPv4 elements: %w", err)
-	}
-	if err := nft.SetAddElements(f.ipv6Set, ipv6Elems); err != nil {
-		return fmt.Errorf("creating IPv6 elements: %w", err)
-	}
-	if err := nft.Flush(); err != nil {
-		return fmt.Errorf("setting nftables set elements: %w", err)
+	if err := f.enforcer.addIPs(f.logger, ipv4ToAllow, ipv6ToAllow); err != nil {
+		return err
 	}
 
 	f.addAllowedTargets(allowedTargets)

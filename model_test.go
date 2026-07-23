@@ -7,79 +7,80 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"time"
 
 	"code.dny.dev/ssrf"
 	"codeberg.org/miekg/dns"
-	"pgregory.net/rapid"
-
-	"github.com/capnspacehook/egress-eddie/resolve"
 )
 
+// outcome is the observable result of a single request/response exchange, as
+// predicted by the model. It maps to the rcode the client should receive.
+type outcome int
+
+const (
+	// outAccept: the response is allowed; the client gets a success rcode.
+	outAccept outcome = iota
+	// outFormErr: the request or response was malformed (errMalformed); with
+	// any non-drop disallowed action the client gets a FORMERR rcode.
+	outFormErr
+	// outActionRcode: the request or response was disallowed; the client gets
+	// the rcode dictated by the filter's disallowed action.
+	outActionRcode
+)
+
+// expectedRcode maps an outcome to the rcode the client should receive given
+// the filter's disallowed action. The property test never uses the drop
+// action, so a rejected exchange always yields a concrete rcode.
+func expectedRcode(oc outcome, action disallowedAction) uint16 {
+	switch oc {
+	case outAccept:
+		return dns.RcodeSuccess
+	case outFormErr:
+		return dns.RcodeFormatError
+	default:
+		switch action {
+		case refuseRcode:
+			return dns.RcodeRefused
+		case nxdomainRcode:
+			return dns.RcodeNameError
+		default:
+			return dns.RcodeSuccess
+		}
+	}
+}
+
+// model is an independent oracle that mirrors the filter's validation and the
+// side effects of accepted responses (IPs added to the enforcer, targets added
+// to the allowedTargets cache). It never calls the code under test, so a bug in
+// the filter can't be mirrored into the oracle.
 type model struct {
-	pending         *pendingModel
-	addrChecker     *ssrf.Guardian
-	allowedIPs      map[netip.Addr]time.Time // value == expiry deadline
-	targetDomains   map[string]time.Time     // value == expiry deadline
-	allowAnswersFor time.Duration
+	addrChecker *ssrf.Guardian
+	// allowedIPs maps every IP an accepted answer added to its clamped TTL in
+	// seconds, mirroring what the enforcer received.
+	allowedIPs map[netip.Addr]uint32
+	// allowedTargets maps every normalized target an accepted answer added to
+	// its clamped TTL, mirroring the filter's allowedTargets cache.
+	allowedTargets map[string]uint32
+
+	minTTL uint32
+	maxTTL uint32
 }
 
-func newModel(ac *ssrf.Guardian) *model {
+func newModel(ac *ssrf.Guardian, minTTL, maxTTL uint32) *model {
 	return &model{
-		pending:         newPendingModel(resolve.DNSQueryTimeout),
-		addrChecker:     ac,
-		allowedIPs:      make(map[netip.Addr]time.Time),
-		targetDomains:   make(map[string]time.Time),
-		allowAnswersFor: propAllowAnswersFor,
+		addrChecker:    ac,
+		allowedIPs:     make(map[netip.Addr]uint32),
+		allowedTargets: make(map[string]uint32),
+		minTTL:         minTTL,
+		maxTTL:         maxTTL,
 	}
 }
 
-// prune drops modeled entries whose deadline has passed. Call after
-// synctest.Wait() so it lines up with the real cache's timer goroutines.
-func (m *model) prune() {
-	now := time.Now()
-	for k, dl := range m.allowedIPs {
-		if !dl.After(now) {
-			delete(m.allowedIPs, k)
-		}
-	}
-	for k, dl := range m.targetDomains {
-		if !dl.After(now) {
-			delete(m.targetDomains, k)
-		}
-	}
-	m.pending.pruneExpiredConns(now)
+func (m *model) clamp(ttl uint32) uint32 {
+	return min(max(ttl, m.minTTL), m.maxTTL)
 }
 
-func (m *model) assertCaches(t *rapid.T, f *filter) {
-	if got := f.allowedIPs.Len(); got != len(m.allowedIPs) {
-		t.Fatalf("allowedIPs size: model=%d real=%d", len(m.allowedIPs), got)
-	}
-	for ip := range m.allowedIPs {
-		if !f.allowedIPs.Exists(ip) {
-			t.Fatalf("allowedIPs missing modeled IP %s", ip)
-		}
-	}
-
-	if got := f.allowedTargets.Len(); got != len(m.targetDomains) {
-		t.Fatalf("additionalDomains size: model=%d real=%d", len(m.targetDomains), got)
-	}
-	for dom := range m.targetDomains {
-		if !f.allowedTargets.Exists(dom) {
-			t.Fatalf("additionalDomains missing modeled domain %q", dom)
-		}
-	}
-
-	if got := f.connections.Len(); got != m.pending.len() {
-		t.Fatalf("connections size: model=%d real=%d", m.pending.len(), got)
-	}
-	for connID := range m.pending.conns {
-		if !f.connections.Exists(connID) {
-			t.Fatalf("connections missing modeled connID %s", connID)
-		}
-	}
-}
-
+// norm lowercases a name and trims a single trailing dot so names can be
+// compared case-insensitively, independent of the filter's PrepareDomainName.
 func norm(name string) string {
 	return strings.ToLower(strings.TrimSuffix(name, "."))
 }
@@ -92,50 +93,98 @@ func inAllowedTargets(name string) bool {
 	return norm(name) == allowedTarget
 }
 
-// domainAllowed mirrors (*filter).domainAllowed for a question/owner name.
-func (m *model) domainAllowed(t *rapid.T, name string) bool {
-	n := norm(name)
-	if !wellFormedName(n) {
-		t.Log("invalid name")
-		return false
-	}
-	if inAllowedDomains(n) {
-		return true
-	}
-	_, ok := m.targetDomains[n]
-	if ok {
-		return true
-	}
-
-	t.Log("not in allowedDomains")
-	return false
+// wellFormedName reports whether validDomainName accepts the (normalized) name,
+// by consulting the validity tags recorded when the name pools were built — it
+// never re-derives validDomainName's logic. Every base name the generators
+// produce is registered in nameValidity; an unregistered name (e.g. one that
+// still carries a "_" prefix label) is treated as malformed, matching the
+// filter's rejection of it.
+func wellFormedName(n string) bool {
+	return nameValidity[n]
 }
 
-// validateName mirrors (*filter).validateDNSName: it applies the qtype-driven
-// _prefix-label rules, then falls back to the membership check. It reuses the
-// production stripPrefixLabels (format logic, safe to share) but NOT the glob
-// matcher (which domainAllowed reimplements as a pool lookup).
-func (m *model) validateName(t *rapid.T, qtype uint16, name string) bool {
+// requestOutcome mirrors (*filter).validateRequest in non-permissive mode: it
+// returns whether the request reaches the upstream resolver and, if not, the
+// outcome the client should observe.
+func (m *model) requestOutcome(msg *dns.Msg) (reaches bool, oc outcome) {
+	if len(msg.Question) == 0 {
+		return false, outFormErr
+	}
+	if msg.Response || len(msg.Answer) > 0 || len(msg.Ns) > 0 {
+		return false, outFormErr
+	}
+	if len(msg.Question) > 1 {
+		return false, outActionRcode
+	}
+	if len(msg.Extra) > 0 {
+		return false, outActionRcode
+	}
+
+	q := msg.Question[0]
+	h := q.Header()
+	if msg.Opcode != dns.OpcodeQuery {
+		return false, outActionRcode
+	}
+	if h.Class != dns.ClassINET {
+		return false, outActionRcode
+	}
+	qtype := dns.RRToType(q)
+	if !slices.Contains(allowedRRTypes, qtype) {
+		return false, outActionRcode
+	}
+	if !m.validateName(qtype, h.Name) {
+		return false, outActionRcode
+	}
+
+	return true, outAccept
+}
+
+// responseOutcome mirrors (*filter).validateResponse for a response built from
+// the given recipe. udpUpstream selects the exact vs case-insensitive question
+// name comparison. It assumes the request already reached the resolver.
+func (m *model) responseOutcome(r *respRecipe, udpUpstream bool, reqClass uint16) outcome {
+	switch r.fault {
+	case faultDropQuestion:
+		return outFormErr
+	case faultID, faultExtraQuestion, faultClass, faultType, faultOpcode, faultNameDifferent:
+		return outActionRcode
+	case faultNameCase:
+		// a case-only difference is a mismatch only under the exact match
+		// used for UDP upstreams; otherwise EqualFold treats it as equal.
+		if udpUpstream {
+			return outActionRcode
+		}
+	default:
+		// faultNone: no compare-level fault, fall through to answer validation.
+	}
+
+	if m.answersValid(r.answer, reqClass) {
+		return outAccept
+	}
+	return outActionRcode
+}
+
+// validateName mirrors (*filter).validateName: it applies the qtype-driven
+// _prefix-label rules using the production StripPrefixLabels (format logic,
+// safe to share), then the membership check.
+func (m *model) validateName(qtype uint16, name string) bool {
 	var stripped string
 	switch qtype {
 	case dns.TypeSRV:
-		s, n := stripPrefixLabels(name)
+		s, n := StripPrefixLabels(name)
 		if n != 2 {
-			t.Log("invalid SRV prefix label count")
 			return false
 		}
 		stripped = s
 	case dns.TypeHTTPS:
-		s, n := stripPrefixLabels(name)
+		s, n := StripPrefixLabels(name)
 		if n != 0 && n != 2 {
-			t.Log("invalid HTTPS prefix label count")
 			return false
 		}
 		stripped = s
 	case dns.TypeSVCB:
-		s, n := stripPrefixLabels(name)
+		s, n := StripPrefixLabels(name)
 		if n == 0 || n > 2 {
-			t.Log("invalid SVCB prefix label count")
 			return false
 		}
 		stripped = s
@@ -143,167 +192,137 @@ func (m *model) validateName(t *rapid.T, qtype uint16, name string) bool {
 		stripped = name
 	}
 
-	return m.domainAllowed(t, stripped)
+	return m.domainAllowed(stripped)
 }
 
-// targetAllowed mirrors (*filter).targetAllowed.
-func (m *model) targetAllowed(t *rapid.T, target string) bool {
+// domainAllowed mirrors (*filter).domainNameAllowed with isTarget=false: a valid
+// name is allowed if it's an allowed domain or has been accumulated as an
+// allowed target by a previously accepted answer.
+func (m *model) domainAllowed(name string) bool {
+	n := norm(name)
+	if !wellFormedName(n) {
+		return false
+	}
+	if inAllowedDomains(n) {
+		return true
+	}
+	_, ok := m.allowedTargets[n]
+	return ok
+}
+
+// targetAllowed mirrors (*filter).targetAllowed / domainNameAllowed with
+// isTarget=true.
+func (m *model) targetAllowed(target string) bool {
 	if target == "." {
 		return true
 	}
 	n := norm(target)
 	if !wellFormedName(n) {
-		t.Log("invalid target name")
 		return false
 	}
-	if inAllowedTargets(n) || inAllowedDomains(n) {
+	if inAllowedDomains(n) || inAllowedTargets(n) {
 		return true
 	}
-	_, ok := m.targetDomains[n]
-	if ok {
-		return true
-	}
-
-	t.Log("not in allowedTargets")
-	return false
+	_, ok := m.allowedTargets[n]
+	return ok
 }
 
-// wellFormedName reports whether validDomainName accepts the (normalized) name,
-// by consulting the validity tags recorded when the name pools were built — it
-// never re-derives validDomainName's logic, so a bug there can't be mirrored
-// into the oracle. Every name the generators produce is registered in
-// nameValidity; an unregistered name means a generator/oracle gap, so it's
-// treated as malformed to surface the mismatch loudly rather than silently.
-func wellFormedName(n string) bool {
-	return nameValidity[n]
-}
+// answersValid mirrors (*filter).validateAnswers, including the in-order
+// allowedTargets accumulation that lets an earlier RR's target authorize a
+// later RR's owner. It never mutates the model.
+func (m *model) answersValid(answers []dns.RR, reqClass uint16) bool {
+	accumulated := make(map[string]bool)
 
-// --- Conditional model checks ----------------------------------------------
-//
-// These decide the verdict for structurally-valid messages, and DO depend on
-// accumulated model state (allowlist, additionalDomains, the answer chain), so
-// they stay in the model.
-
-// requestNameAllowed assumes a structurally valid request (gate passed): is the
-// single question name allowed?
-func (m *model) requestNameAllowed(t *rapid.T, msg *dns.Msg) bool {
-	q := msg.Question[0]
-
-	return m.validateName(t, dns.RRToType(q), q.Header().Name)
-}
-
-// responseConditionalAccept assumes an established connection with a correlated
-// outstanding request (gate passed): is the response allowed? Question
-// allowlist plus the in-order answer-chain validation.
-func (m *model) responseConditionalAccept(t *rapid.T, msg *dns.Msg) bool {
-	q := msg.Question[0]
-	if len(msg.Question) != 1 || !m.validateName(t, dns.RRToType(q), q.Header().Name) {
-		return false
-	}
-	if len(msg.Answer) == 0 {
-		return true
-	}
-	return m.answersValid(t, msg)
-}
-
-// answersValid mirrors validateDNSAnswers, INCLUDING the in-order
-// allowedTargets accumulation. This is the heart of the chaining property.
-func (m *model) answersValid(t *rapid.T, msg *dns.Msg) bool {
-	var accumulated []string // normalized targets allowed by earlier RRs
-
-	for _, a := range msg.Answer {
-		if a.Header().Class != dns.ClassINET {
-			t.Log("non-INET answer RR class")
+	for _, a := range answers {
+		h := a.Header()
+		if h.Class != reqClass {
+			return false
+		}
+		rrType := dns.RRToType(a)
+		if !slices.Contains(allowedRRTypes, rrType) {
 			return false
 		}
 
-		owner := norm(a.Header().Name)
-
-		// owner allowed if it's a target accumulated from an earlier RR,
-		// otherwise it must be allowed as a question/owner name (with the
-		// same qtype-driven prefix rules the question uses).
-		if !slices.Contains(accumulated, owner) {
-			if !m.validateName(t, dns.RRToType(a), a.Header().Name) {
+		owner := norm(h.Name)
+		if !accumulated[owner] {
+			if !m.validateName(rrType, h.Name) {
 				return false
 			}
 		}
 
-		target, targetBearing, supported := rrTarget(a)
-		if !supported {
-			t.Log("disallowed RR type")
-			return false // disallowed RR type (TXT, unknown, ...) -> drop reply
-		}
+		target, targetBearing := rrTarget(a)
 		if !targetBearing {
 			switch ans := a.(type) {
 			case *dns.A:
-				if err := m.addrChecker.SafeAddr(ans.Addr); err != nil {
-					t.Log("disallowed A IP")
+				if !ans.Addr.Is4() {
+					return false
+				}
+				if m.addrChecker.SafeAddr(ans.Addr) != nil {
 					return false
 				}
 			case *dns.AAAA:
-				if err := m.addrChecker.SafeAddr(ans.Addr); err != nil {
-					t.Log("disallowed AAAA IP")
+				if !ans.Addr.Is6() || ans.Addr.Is4In6() {
+					return false
+				}
+				if m.addrChecker.SafeAddr(ans.Addr) != nil {
 					return false
 				}
 			}
-			continue // A/AAAA: no target to validate
-		}
-		if target == "" {
-			t.Log("empty target")
-			return false // malformed zero-rdlength target -> drop reply
+			continue
 		}
 		if target == "." {
-			continue // legal "no endpoint" -> skip, no accumulation
+			continue
 		}
-		if !m.targetAllowed(t, target) {
+		if !m.targetAllowed(target) {
 			return false
 		}
-		accumulated = append(accumulated, norm(target))
+		accumulated[norm(target)] = true
 	}
 
 	return true
 }
 
-// answerSideEffects mirrors the side-effect loop of the response callback.
-// Only valid to call on a fully-accepted reply.
-func (m *model) answerSideEffects(msg *dns.Msg) {
-	dl := time.Now().Add(m.allowAnswersFor)
-
-	for _, a := range msg.Answer {
+// applyAnswers mirrors the side effects of an accepted response: A/AAAA IPs go
+// to allowedIPs (the enforcer), target-bearing RRs' targets go to
+// allowedTargets, all with the answer's clamped TTL. Only valid to call on an
+// accepted response, and only before the response is sent so it does not race
+// the filter mutating the shared answer records.
+func (m *model) applyAnswers(answers []dns.RR) {
+	for _, a := range answers {
+		ttl := m.clamp(a.Header().TTL)
 		switch ans := a.(type) {
 		case *dns.A:
-			m.allowedIPs[ans.Addr] = dl
+			m.allowedIPs[ans.Addr] = ttl
 		case *dns.AAAA:
-			m.allowedIPs[ans.Addr] = dl
-			if ans.Addr.Is4In6() {
-				m.allowedIPs[ans.Addr.Unmap()] = dl
-			}
+			m.allowedIPs[ans.Addr] = ttl
 		default:
-			if t, tb, _ := rrTarget(a); tb && t != "" && t != "." {
-				m.targetDomains[norm(t)] = dl
+			target, targetBearing := rrTarget(a)
+			if targetBearing && target != "" && target != "." {
+				m.allowedTargets[norm(target)] = ttl
 			}
 		}
 	}
 }
 
-// rrTarget mirrors the type switch in validateDNSAnswers exactly.
-//   - targetBearing distinguishes A/AAAA (no target) from CNAME/SRV/... (target).
-//   - supported is false for RR types egress-eddie rejects (TXT, NS, unknown).
-func rrTarget(a dns.RR) (target string, targetBearing, supported bool) {
+// rrTarget mirrors the type switch in validateAnswers. targetBearing
+// distinguishes A/AAAA (no target) from CNAME/SRV/... (target). Only RR types
+// in allowedRRTypes are considered; other types are rejected by answersValid
+// before this is consulted for side effects.
+func rrTarget(a dns.RR) (target string, targetBearing bool) {
 	switch ans := a.(type) {
 	case *dns.A, *dns.AAAA:
-		return "", false, true // supported, but no target
+		return "", false
 	case *dns.CNAME:
-		return ans.Target, true, true
+		return ans.Target, true
 	case *dns.SRV:
-		return ans.Target, true, true
+		return ans.Target, true
 	case *dns.HTTPS:
-		return ans.Target, true, true
+		return ans.Target, true
 	case *dns.SVCB:
-		return ans.Target, true, true
+		return ans.Target, true
 	case *dns.MX:
-		return ans.Mx, true, true
+		return ans.Mx, true
 	default:
-		return "", false, false // TXT, NS, unknown numeric types, ...
+		return "", false
 	}
 }

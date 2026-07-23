@@ -63,7 +63,13 @@ type Config struct {
 
 	Filters []FilterOptions `toml:"filters,omitempty"`
 
+	// sender allows the DNS client used to send requests to upstream
+	// to be overridden, used by tests to mock sending and receiving.
 	sender resolve.DNSSender
+	// enforcerCreator returns an enforcer that can allow IPs for a
+	// limited time; it can be overridden to allow tests to mock
+	// nftables sets.
+	enforcerCreator func(opts *FilterOptions) (enforcer, error)
 }
 
 type FilterOptions struct {
