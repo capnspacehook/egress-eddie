@@ -19,10 +19,6 @@ func (b *blockingSender) SendRequest(ctx context.Context, dnsReq *dns.Msg) (*dns
 	return b.resp, nil
 }
 
-func (*blockingSender) ResponsesValidated() bool {
-	return false
-}
-
 func (*blockingSender) TransportType() string {
 	return "blocking"
 }

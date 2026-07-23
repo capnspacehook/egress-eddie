@@ -91,7 +91,7 @@ type FilterOptions struct {
 	// a client or response from upstream is disallowed. The possible
 	// actions are:
 	// - drop: drop the request
-	// - refuseRcode: return a response with a REFUSED rcode
+	// - refusedRcode: return a response with a REFUSED rcode
 	// - nxdomainRcode: return a response with a NXDOMAIN rcode
 	//
 	// If this is unset, the default is to drop.

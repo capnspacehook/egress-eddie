@@ -558,7 +558,9 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 			rcode = dns.RcodeServerFailure
 		}
 
-		if !f.permissiveMode {
+		// send the response we have through if we're in permissive mode,
+		// but create a response if we don't have one
+		if !f.permissiveMode || resp == nil {
 			resp = createResponse(req, rcode)
 		}
 	}

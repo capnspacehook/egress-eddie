@@ -87,7 +87,7 @@ func NewSingleFlightSender(sender DNSSender) DNSSender {
 	}
 }
 
-func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
+func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
 	ri, err := types.NewRequestInfo(req)
 	if err != nil {
 		return nil, err
@@ -97,7 +97,7 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (res
 	ri.ID = 0
 	ri.Name = strings.ToLower(req.Question[0].Header().Name)
 
-	respMsg, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {
+	resp, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {
 		return s.sender.SendRequest(ctx, req)
 	})
 	if err != nil {
@@ -105,18 +105,28 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (res
 	}
 
 	if !shared {
-		return respMsg, nil
+		return resp, nil
 	}
 
 	// copy the response message to avoid callers causing races and
 	// set the ID and qname to match the request
-	respCopy := respMsg.Copy()
+	respCopy := resp.Copy()
 	respCopy.ID = req.ID
-	// dns.Msg.Copy does a shallow copy, so we need to create a new slice
+	// dns.Msg.Copy does a shallow copy, so we need to create new slices
 	respCopy.Question = slices.Clone(req.Question)
+	respCopy.Answer = cloneRRs(resp.Answer)
+	respCopy.Ns = cloneRRs(resp.Ns)
 	respCopy.Question[0].Header().Name = req.Question[0].Header().Name
 
 	return respCopy, nil
+}
+
+func cloneRRs(rrs []dns.RR) []dns.RR {
+	rrsCopy := make([]dns.RR, len(rrs))
+	for i, rr := range rrs {
+		rrsCopy[i] = rr.Clone()
+	}
+	return rrsCopy
 }
 
 func (s *singleFlightSender) TransportType() string {
