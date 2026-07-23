@@ -432,7 +432,7 @@ func checkPattern(pattern string) error {
 // found but this allows us to have less confusing error messages
 // without mentioning a pattern
 func validLowerDomainName(dn string) error {
-	if err := validDomainName(dn); err != nil {
+	if err := ValidDomainName(dn); err != nil {
 		return err
 	}
 
@@ -444,59 +444,6 @@ func validLowerDomainName(dn string) error {
 	}
 
 	return nil
-}
-
-func validDomainName(dn string) error {
-	if dn == "" {
-		return errors.New("is empty")
-	} else if len(dn) > 255 {
-		return errors.New("exceeds 255 characters")
-	}
-
-	if dn[0] == '.' {
-		return errors.New("starts with a dot")
-	}
-
-	labelLen := 0
-	lastRune := rune(-1)
-	for _, r := range dn {
-		labelLen++
-
-		if labelLen == 1 && r == '-' {
-			return errors.New("label starts with a dash")
-		}
-
-		if r == '.' {
-			if labelLen-1 > 63 {
-				return errors.New("label exceeds 63 characters")
-			} else if lastRune == '-' {
-				return errors.New("label ends with a dash")
-			} else if labelLen == 1 && lastRune == '.' {
-				return errors.New("label is empty")
-			}
-
-			labelLen = 0
-		} else if !validDomainRune(r) {
-			return fmt.Errorf("contains illegal character %c", r)
-		}
-
-		lastRune = r
-	}
-
-	if labelLen > 63 {
-		return errors.New("label exceeds 63 characters")
-	} else if lastRune == '-' {
-		return errors.New("label ends with a dash")
-	}
-
-	return nil
-}
-
-func validDomainRune(r rune) bool {
-	if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '.' {
-		return true
-	}
-	return false
 }
 
 func containsAfter[T comparable](s []T, v T, i int) bool {

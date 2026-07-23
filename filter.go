@@ -758,7 +758,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (ipv4
 
 		// if the owner name is a target from a previous allowed RR it's
 		// safe to allow it
-		if _, ok := allowedTargets[prepareDomainName(h.Name)]; !ok {
+		if _, ok := allowedTargets[PrepareDomainName(h.Name)]; !ok {
 			ok, err := f.validateName(rrType, h.Name)
 			if err != nil {
 				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(rrType), err)) {
@@ -840,7 +840,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (ipv4
 				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
 			}
 		}
-		allowedTargets[prepareDomainName(target)] = ttl
+		allowedTargets[PrepareDomainName(target)] = ttl
 	}
 
 	return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate.result()
@@ -852,7 +852,7 @@ func (f *filter) validateName(qtype uint16, name string) (bool, error) {
 	var strippedName string
 	switch qtype {
 	case dns.TypeSRV:
-		s, labelsStripped := stripPrefixLabels(name)
+		s, labelsStripped := StripPrefixLabels(name)
 		if labelsStripped < 2 {
 			return false, errors.New("not enough prefix labels")
 		} else if labelsStripped > 2 {
@@ -860,13 +860,13 @@ func (f *filter) validateName(qtype uint16, name string) (bool, error) {
 		}
 		strippedName = s
 	case dns.TypeHTTPS:
-		s, labelsStripped := stripPrefixLabels(name)
+		s, labelsStripped := StripPrefixLabels(name)
 		if labelsStripped != 0 && labelsStripped != 2 {
 			return false, errors.New("unexpected number of prefix labels")
 		}
 		strippedName = s
 	case dns.TypeSVCB:
-		s, labelsStripped := stripPrefixLabels(name)
+		s, labelsStripped := StripPrefixLabels(name)
 		if labelsStripped == 0 {
 			return false, errors.New("no prefix labels")
 		} else if labelsStripped > 2 {
@@ -903,7 +903,7 @@ func (f *filter) targetAllowed(target string) (bool, error) {
 }
 
 func (f *filter) domainNameAllowed(domain string, isTarget bool) (bool, error) {
-	err := validDomainName(domain)
+	err := ValidDomainName(domain)
 	if err != nil {
 		return false, err
 	}
@@ -913,7 +913,7 @@ func (f *filter) domainNameAllowed(domain string, isTarget bool) (bool, error) {
 		return true, nil
 	}
 
-	lowerDomain := prepareDomainName(domain)
+	lowerDomain := PrepareDomainName(domain)
 	f.logger.Debug("checking if domain is allowed", zap.String("domain", lowerDomain))
 
 	for _, matcher := range f.opts.allowedDomainMatchers {

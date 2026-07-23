@@ -108,19 +108,3 @@ func domainAllowed(t *rapid.T, f *filter, domain string) bool {
 	}
 	return ok
 }
-
-func TestStripPrefixLabels(t *testing.T) {
-	t.Parallel()
-
-	rapid.Check(t, func(t *rapid.T) {
-		pd := GenPrefixedDomainName().Draw(t, "prefixedDomain")
-
-		stripped, numLabels := stripPrefixLabels(pd.Name)
-		if numLabels != pd.PrefixLabels {
-			t.Errorf("numLabels mismatch: want %d, got %d", pd.PrefixLabels, numLabels)
-		}
-		if stripped != pd.Name[pd.PostPrefixIdx:] {
-			t.Errorf("stripped name mismatch: want %q, got %q", pd.Name[pd.PostPrefixIdx:], stripped)
-		}
-	})
-}

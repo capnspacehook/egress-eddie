@@ -2,11 +2,9 @@ package egresseddie
 
 import (
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/matryer/is"
 	"pgregory.net/rapid"
 )
 
@@ -98,91 +96,4 @@ func TestConfigProperties(t *testing.T) {
 		config := generateConfig().Draw(t, "config")
 		_ = checkConfig(&config)
 	})
-}
-
-func TestValidDomainName(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name       string
-		domainName string
-		err        string
-	}{
-		{
-			name:       "valid",
-			domainName: "domain.com",
-		},
-		{
-			name:       "valid with dash",
-			domainName: "domain-name.com",
-		},
-		{
-			name:       "valid many labels",
-			domainName: "a.b.c.d.e.f.g.domain.com",
-		},
-		{
-			name:       "valid with dot at end",
-			domainName: "domain.com.",
-		},
-		{
-			name:       "with underscore",
-			domainName: "domain_name.com",
-			err:        "contains illegal character _",
-		},
-		{
-			name:       "with symbol",
-			domainName: "sub#dom.domain.com",
-			err:        "contains illegal character #",
-		},
-		{
-			name:       "with leading hyphen",
-			domainName: "-sub.domain.com",
-			err:        "label starts with a dash",
-		},
-		{
-			name:       "with trailing hyphen",
-			domainName: "sub-.domain.com",
-			err:        "label ends with a dash",
-		},
-		{
-			name:       "label max length",
-			domainName: strings.Repeat("a", 63) + ".domain.com",
-		},
-		{
-			name:       "too long",
-			domainName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
-			err:        "exceeds 255 characters",
-		},
-		{
-			name:       "label too long",
-			domainName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.domain.com",
-			err:        "label exceeds 63 characters",
-		},
-		{
-			name:       "last label too long",
-			domainName: "sub.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			err:        "label exceeds 63 characters",
-		},
-		{
-			name:       "empty label",
-			domainName: "a..com",
-			err:        "label is empty",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			is := is.New(t)
-
-			err := validDomainName(tt.domainName)
-			if tt.err == "" {
-				is.NoErr(err)
-			} else {
-				is.True(err != nil)
-				is.Equal(tt.err, err.Error())
-			}
-		})
-	}
 }

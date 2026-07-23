@@ -1,0 +1,889 @@
+// Command ee-configgen reads Egress Eddie's JSON log output and proposes an
+// Egress Eddie config based on the traffic that was blocked.
+//
+// It is meant to be run after observing Egress Eddie in action, ideally with
+// the "-insecure-permissive" flag so that traffic is logged but not actually
+// dropped. It groups rejected DNS requests and responses by the filter that
+// handled them (using the "filter.name" field that Egress Eddie stamps on
+// every log line) and, for each filter, works out which domain names would
+// need to be allowed for that traffic to succeed.
+//
+// If an existing config is supplied with -config, the proposal is built on top
+// of it: settings for known filters are preserved, domains already permitted by
+// existing patterns are not re-proposed, and filters that only appear in the
+// logs are emitted as new stanzas with a placeholder listenPort for the
+// operator to fill in.
+//
+// The proposed config is written to stdout (or -o); a human-readable summary of
+// what was found, and why, is written to stderr.
+package main
+
+// NOTE: This file is mostly AI generated and was cleaned up and
+// reviewed by a human.
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+	"github.com/capnspacehook/glob"
+
+	egresseddie "github.com/capnspacehook/egress-eddie"
+)
+
+// Messages Egress Eddie logs when it rejects traffic. See filter.go's
+// handleRequest.
+const (
+	msgRequestRejected  = "request rejected"
+	msgResponseRejected = "response rejected"
+)
+
+// logEntry mirrors the subset of Egress Eddie's zap JSON log output that we
+// care about. Unknown fields are ignored by encoding/json.
+type logEntry struct {
+	Level  string `json:"level"`
+	Msg    string `json:"msg"`
+	Filter string `json:"filter.name"`
+	// Egress Eddie logs a single "reason" string for standalone errors
+	// (e.g. malformed messages) and a "reasons" array when it aggregates
+	// several validation failures for one request/response via its
+	// errorGate. Either or both may be present on a rejection line.
+	Reason  string   `json:"reason"`
+	Reasons []string `json:"reasons"`
+	// ConnSrc is the "IP:port" of the client whose traffic was filtered, as
+	// stamped on every log line by Egress Eddie (see filter.go's "conn.src").
+	ConnSrc   string        `json:"conn.src"`
+	Questions []logQuestion `json:"questions"`
+	Answers   []logAnswer   `json:"answers"`
+}
+
+// srcIP returns just the client IP from the "conn.src" field, dropping the
+// port (and any surrounding brackets on IPv6). It returns "" if the field is
+// empty or unparseable.
+func (e *logEntry) srcIP() string {
+	if e.ConnSrc == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(e.ConnSrc); err == nil {
+		return host
+	}
+	return e.ConnSrc
+}
+
+// reasons returns every rejection reason on the entry, preferring the
+// aggregated "reasons" array and falling back to the scalar "reason".
+func (e *logEntry) reasons() []string {
+	if len(e.Reasons) > 0 {
+		return e.Reasons
+	}
+	if e.Reason != "" {
+		return []string{e.Reason}
+	}
+	return nil
+}
+
+type logQuestion struct {
+	Name  string `json:"name"`
+	Class string `json:"class"`
+	Type  string `json:"type"`
+}
+
+type logAnswer struct {
+	OwnerName string `json:"owner_name"`
+	Type      string `json:"type"`
+	// Name is the target of CNAME/SRV/HTTPS/SVCB answers (MX uses it too);
+	// it is the field most answer types log their target under.
+	Name string `json:"name"`
+}
+
+// candidate is a domain name that a filter would need to allow, along with why
+// we think so.
+type candidate struct {
+	name   string // normalized: lowercased, no trailing dot, prefix labels stripped
+	target bool   // true => belongs in allowedTargets, false => allowedDomains
+	count  int    // number of log entries that hit this candidate (not reasons)
+	// sources counts, per client IP, how many log entries from that client hit
+	// this candidate.
+	sources map[string]int
+	// parents holds the normalized question/parent domains a target was seen
+	// under (empty for plain domain candidates).
+	parents map[string]struct{}
+	sample  string // a sample raw reason, for the summary
+}
+
+// filterFindings accumulates everything learned about one filter from the logs.
+type filterFindings struct {
+	name       string
+	order      int                   // first-seen order, for stable output
+	candidates map[string]*candidate // keyed by "target\x00name" so a name can appear as both
+	notes      map[string]*note      // rejections we can't turn into config, keyed by note text
+}
+
+// note records a rejection that can't be resolved by adding a domain name
+// (an IP/CIDR denial, an unsupported query type, a malformed name, etc.).
+type note struct {
+	text    string
+	count   int
+	sources map[string]int
+	sample  string
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "ee-configgen: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	logPath := flag.String("logs", "-", `path to Egress Eddie's JSON log file ("-" for stdin)`)
+	confPath := flag.String("config", "", "path to the current Egress Eddie config to build on top of (optional)")
+	outPath := flag.String("o", "-", `path to write the proposed config to ("-" for stdout)`)
+	flag.Usage = func() {
+		fmt.Fprint(os.Stderr, `ee-configgen proposes an Egress Eddie config from its JSON logs.
+
+Usage:
+  ee-configgen [-logs FILE] [-config FILE] [-o FILE]
+
+The logs are best captured with Egress Eddie running in permissive mode
+(-insecure-permissive) so that nothing is actually blocked while you exercise
+the traffic you want to allow.
+
+Flags:
+`)
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+
+	// Read logs.
+	var logReader io.Reader
+	if *logPath == "-" {
+		logReader = os.Stdin
+	} else {
+		f, err := os.Open(*logPath)
+		if err != nil {
+			return fmt.Errorf("opening log file: %w", err)
+		}
+		defer f.Close()
+		logReader = f
+	}
+
+	findings, stats, err := parseLogs(logReader)
+	if err != nil {
+		return err
+	}
+
+	// Read the existing config, if any.
+	existing := &egresseddie.Config{}
+	if *confPath != "" {
+		md, err := toml.DecodeFile(*confPath, existing)
+		if err != nil {
+			return fmt.Errorf("parsing config %q: %w", *confPath, err)
+		}
+		if undec := md.Undecoded(); len(undec) > 0 {
+			keys := make([]string, len(undec))
+			for i, k := range undec {
+				keys[i] = k.String()
+			}
+			fmt.Fprintf(os.Stderr, "warning: ignoring unknown config keys: %s\n", strings.Join(keys, ", "))
+		}
+	}
+
+	proposed, newFilters, provenance := buildConfig(existing, findings)
+
+	// Encode the config body, then annotate each allowedTargets element with the
+	// parent domain(s) it came from; the TOML encoder emits arrays inline and
+	// can't attach per-element comments, so we expand them afterwards.
+	var body bytes.Buffer
+	enc := toml.NewEncoder(&body)
+	// Keep keys under [[filters]] flush-left instead of indented; array
+	// elements are still indented by prettifyArrays.
+	enc.Indent = ""
+	if err := enc.Encode(proposed); err != nil {
+		return fmt.Errorf("encoding proposed config: %w", err)
+	}
+
+	var buf bytes.Buffer
+	writeHeader(&buf, *confPath, stats, newFilters)
+	buf.WriteString(prettifyArrays(body.String(), provenance))
+
+	if *outPath == "-" {
+		if _, err := os.Stdout.Write(buf.Bytes()); err != nil {
+			return err
+		}
+	} else {
+		if err := os.WriteFile(*outPath, buf.Bytes(), 0o644); err != nil {
+			return fmt.Errorf("writing proposed config: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "wrote proposed config to %s\n", *outPath)
+	}
+
+	writeSummary(os.Stderr, findings, stats)
+	return nil
+}
+
+// logStats is diagnostic information about the parse, shown in the summary and
+// the generated config's header.
+type logStats struct {
+	lines        int
+	parsed       int
+	rejected     int
+	filtersSeen  int
+	skippedLines int
+}
+
+func parseLogs(r io.Reader) (map[string]*filterFindings, logStats, error) {
+	findings := make(map[string]*filterFindings)
+	var stats logStats
+
+	sc := bufio.NewScanner(r)
+	// DNS log lines with full packet logging can be large; allow up to 8 MiB.
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		stats.lines++
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+
+		var e logEntry
+		if err := json.Unmarshal(line, &e); err != nil {
+			stats.skippedLines++
+			continue
+		}
+		stats.parsed++
+
+		if e.Msg != msgRequestRejected && e.Msg != msgResponseRejected {
+			continue
+		}
+		stats.rejected++
+
+		ff := findings[e.Filter]
+		if ff == nil {
+			ff = &filterFindings{
+				name:       e.Filter,
+				order:      len(findings),
+				candidates: make(map[string]*candidate),
+				notes:      make(map[string]*note),
+			}
+			findings[e.Filter] = ff
+		}
+		ff.ingest(&e)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, stats, fmt.Errorf("reading logs: %w", err)
+	}
+
+	stats.filtersSeen = len(findings)
+	return findings, stats, nil
+}
+
+// ingest classifies a rejected log entry into domain/target candidates or
+// notes. A single entry may carry several reasons (one per failed answer, say),
+// each of which is classified independently. Counting is per-entry: if several
+// reasons on the same entry resolve to the same candidate or note, it is only
+// counted as a single hit (and a single hit from the entry's source IP).
+func (ff *filterFindings) ingest(e *logEntry) {
+	var qname string
+	if len(e.Questions) > 0 {
+		qname = e.Questions[0].Name
+	}
+	src := e.srcIP()
+
+	// seen dedupes candidates/notes within this one log entry so multiple
+	// reasons naming the same thing don't inflate the hit count.
+	seen := make(map[string]struct{})
+
+	reasons := e.reasons()
+	if len(reasons) == 0 {
+		// A rejection with no reason shouldn't happen, but don't drop it
+		// silently if it does.
+		ff.addNote(fmt.Sprintf("rejected with no reason logged (for %s)", cmp.Or(qname, "<no question>")), "", src, seen)
+		return
+	}
+	for _, reason := range reasons {
+		ff.ingestReason(reason, qname, src, seen)
+	}
+}
+
+// ingestReason turns one rejection reason into a candidate or a note. seen is
+// the per-entry dedup set (see ingest).
+func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[string]struct{}) {
+	quoted := firstQuoted(reason)
+
+	switch classifyReason(reason) {
+	case reasonQuestionDomain, reasonOwnerDomain:
+		ff.addCandidate(cmp.Or(quoted, qname), false, "", reason, src, seen)
+	case reasonTarget:
+		// The question domain is the parent the target was resolved under.
+		ff.addCandidate(quoted, true, qname, reason, src, seen)
+	default:
+		// Not fixable by allowing a domain name (IP/CIDR denial, unsupported
+		// query type, malformed name, oversized message, etc.). Record it so
+		// the operator can decide what to do.
+		ctx := qname
+		if ctx == "" {
+			ctx = "<no question>"
+		}
+		ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx)), reason, src, seen)
+	}
+}
+
+// addCandidate records a domain/target candidate. parent, if non-empty, is the
+// question domain a target was seen under. src is the client IP (may be ""),
+// and seen dedupes within a single log entry.
+func (ff *filterFindings) addCandidate(rawName string, target bool, parent, reason, src string, seen map[string]struct{}) {
+	name, ok := normalizeDomain(rawName)
+	if !ok {
+		// A name we can't turn into a valid config entry; surface it as a note
+		// rather than silently dropping it.
+		ff.addNote(fmt.Sprintf("could not use rejected name %q: %s", rawName, reason), reason, src, seen)
+		return
+	}
+
+	key := fmt.Sprintf("%t\x00%s", target, name)
+	c := ff.candidates[key]
+	if c == nil {
+		c = &candidate{
+			name:    name,
+			target:  target,
+			sources: make(map[string]int),
+			parents: make(map[string]struct{}),
+			sample:  reason,
+		}
+		ff.candidates[key] = c
+	}
+	// Record target provenance regardless of dedup; it's a set, so repeats are
+	// harmless and we want every parent a target appeared under.
+	if target {
+		if p, ok := normalizeDomain(parent); ok {
+			c.parents[p] = struct{}{}
+		}
+	}
+
+	if _, dup := seen[key]; dup {
+		return
+	}
+	seen[key] = struct{}{}
+	c.count++
+	if src != "" {
+		c.sources[src]++
+	}
+}
+
+func (ff *filterFindings) addNote(text, sample, src string, seen map[string]struct{}) {
+	n := ff.notes[text]
+	if n == nil {
+		n = &note{text: text, sources: make(map[string]int), sample: sample}
+		ff.notes[text] = n
+	}
+
+	key := "note\x00" + text
+	if _, dup := seen[key]; dup {
+		return
+	}
+	seen[key] = struct{}{}
+	n.count++
+	if src != "" {
+		n.sources[src]++
+	}
+}
+
+type reasonKind int
+
+const (
+	reasonOther reasonKind = iota
+	reasonQuestionDomain
+	reasonOwnerDomain
+	reasonTarget
+)
+
+// classifyReason maps an Egress Eddie rejection reason to what would fix it.
+// The substrings come from the error strings in filter.go.
+func classifyReason(reason string) reasonKind {
+	// Egress Eddie always formats the offending domain name with %q, so the
+	// discriminating words ("target", "owner domain name", "domain name") all
+	// appear before the first double quote. Match only that prefix; otherwise a
+	// domain name that itself contains a word like "target" (e.g. target.com in
+	// a question rejection) would be misclassified and bucketed as a target.
+	prefix := reason
+	if before, _, ok := strings.Cut(reason, "\""); ok {
+		prefix = before
+	}
+	switch {
+	case strings.Contains(prefix, "target"):
+		// "target domain name %q in answer is not allowed"
+		// "validating target %q in answer ..."
+		return reasonTarget
+	case strings.Contains(prefix, "owner domain name"):
+		// "owner domain name %q in answer of RR type %s is not allowed"
+		// "validating owner domain name %q in answer ..."
+		return reasonOwnerDomain
+	case strings.Contains(prefix, "domain name"):
+		// "domain name %q in question is not allowed"
+		// "validating domain name %q in question: ..."
+		return reasonQuestionDomain
+	default:
+		return reasonOther
+	}
+}
+
+// firstQuoted returns the text between the first pair of double quotes in s, or
+// "" if there isn't one. Egress Eddie quotes domain names in its reasons with
+// %q, which survives JSON decoding as literal double quotes.
+func firstQuoted(s string) string {
+	i := strings.IndexByte(s, '"')
+	if i < 0 {
+		return ""
+	}
+	j := strings.IndexByte(s[i+1:], '"')
+	if j < 0 {
+		return ""
+	}
+	return s[i+1 : i+1+j]
+}
+
+// normalizeDomain strips any leading underscore-prefixed service/protocol
+// labels (as Egress Eddie does for SRV/HTTPS/SVCB before matching), then
+// lowercases and drops the trailing dot, then validates it looks like a domain
+// name usable in a config. It reuses Egress Eddie's own StripPrefixLabels and
+// PrepareDomainName so the normalization matches what the filter actually does.
+func normalizeDomain(name string) (string, bool) {
+	stripped, _ := egresseddie.StripPrefixLabels(strings.TrimSpace(name))
+	name = egresseddie.PrepareDomainName(stripped)
+	if name == "" {
+		return "", false
+	}
+
+	if err := egresseddie.ValidDomainName(name); err != nil {
+		return "", false
+	}
+	return name, true
+}
+
+// prepareName returns a normalized form of name for display, falling back to
+// def if it can't be normalized.
+func prepareName(name, def string) string {
+	if n, ok := normalizeDomain(name); ok {
+		return n
+	}
+	return def
+}
+
+// buildConfig merges log findings into the existing config, returning the
+// proposed config, the names of filters that were newly created (which need a
+// listenPort filled in), and the provenance of every allowed target that was
+// added (filter name -> target name -> sorted parent domains). The provenance
+// is used to annotate each allowedTargets element with a comment.
+func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindings) (*egresseddie.Config, []string, map[string]map[string][]string) {
+	out := *existing // copy globals
+	out.Filters = slices.Clone(existing.Filters)
+
+	byName := make(map[string]int, len(out.Filters))
+	for i := range out.Filters {
+		byName[out.Filters[i].Name] = i
+	}
+
+	var newFilters []string
+	provenance := make(map[string]map[string][]string)
+
+	// Process filters in a stable order: existing first (config order), then
+	// log-only filters by first-seen order.
+	for _, ff := range sortedFindings(findings) {
+		idx, ok := byName[ff.name]
+		if !ok {
+			// A filter that only appears in the logs. Create a stanza with a
+			// placeholder listenPort (0 is invalid, forcing the operator to
+			// set it).
+			nf := egresseddie.FilterOptions{Name: ff.name}
+			domains, targets := ff.resolve(&nf)
+			nf.AllowedDomains = domains
+			nf.AllowedTargets = targets
+			out.Filters = append(out.Filters, nf)
+			byName[ff.name] = len(out.Filters) - 1
+			newFilters = append(newFilters, ff.name)
+			ff.recordProvenance(provenance, targets)
+			continue
+		}
+
+		f := &out.Filters[idx]
+		domains, targets := ff.resolve(f)
+		f.AllowedDomains = mergeSorted(f.AllowedDomains, domains)
+		f.AllowedTargets = mergeSorted(f.AllowedTargets, targets)
+		ff.recordProvenance(provenance, targets)
+	}
+
+	return &out, newFilters, provenance
+}
+
+// recordProvenance records, for each newly added target of this filter, the
+// parent domain(s) it was resolved under, into prov[filter][target].
+func (ff *filterFindings) recordProvenance(prov map[string]map[string][]string, targets []string) {
+	for _, t := range targets {
+		c := ff.candidates[fmt.Sprintf("%t\x00%s", true, t)]
+		if c == nil {
+			continue
+		}
+		parents := sortedKeys(c.parents)
+		if len(parents) == 0 {
+			continue
+		}
+		if prov[ff.name] == nil {
+			prov[ff.name] = make(map[string][]string)
+		}
+		prov[ff.name][t] = parents
+	}
+}
+
+// resolve turns a filter's candidates into the new domain and target names that
+// should be added, skipping anything already permitted by f's existing
+// patterns. The returned slices are sorted and de-duplicated.
+func (ff *filterFindings) resolve(f *egresseddie.FilterOptions) (domains, targets []string) {
+	// If the filter already allows every domain, no domain/target entry can
+	// change anything; only notes (IP denials etc.) remain relevant.
+	if f.AllowAllDomains {
+		return nil, nil
+	}
+
+	domainMatchers := compileMatchers(f.AllowedDomains)
+	targetMatchers := compileMatchers(f.AllowedTargets)
+
+	matchedByDomain := func(name string) bool {
+		for _, m := range domainMatchers {
+			if m.Match(name) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Partition candidates in a single pass: resolve domains immediately (so
+	// domainSet is complete) and defer targets, which need domainSet to be
+	// fully built before they can be checked against it.
+	domainSet := make(map[string]struct{})
+	var targetCandidates []*candidate
+	for _, c := range ff.candidates {
+		if c.target {
+			targetCandidates = append(targetCandidates, c)
+			continue
+		}
+		if matchedByDomain(c.name) {
+			continue
+		}
+		domainSet[c.name] = struct{}{}
+	}
+
+	targetSet := make(map[string]struct{})
+	for _, c := range targetCandidates {
+		// A target already covered by an allowed domain, an allowed target,
+		// or one of the domains we're about to add, needs no target entry.
+		if matchedByDomain(c.name) {
+			continue
+		}
+		if _, ok := domainSet[c.name]; ok {
+			continue
+		}
+		matched := false
+		for _, m := range targetMatchers {
+			if m.Match(c.name) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		targetSet[c.name] = struct{}{}
+	}
+
+	return sortedKeys(domainSet), sortedKeys(targetSet)
+}
+
+func compileMatchers(patterns []string) []glob.Glob {
+	matchers := make([]glob.Glob, 0, len(patterns))
+	for _, p := range patterns {
+		// Egress Eddie compiles allowed domain/target patterns with '.' as the
+		// separator; mirror that so wildcard scoping matches its behavior.
+		g, err := glob.Compile(strings.ToLower(p), '.')
+		if err != nil {
+			continue
+		}
+		matchers = append(matchers, g)
+	}
+	return matchers
+}
+
+func sortedFindings(findings map[string]*filterFindings) []*filterFindings {
+	out := make([]*filterFindings, 0, len(findings))
+	for _, ff := range findings {
+		out = append(out, ff)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].order < out[j].order })
+	return out
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// mergeSorted returns the union of existing and additions, sorted and
+// de-duplicated. Existing entries are preserved verbatim (they may be
+// wildcards we don't want to rewrite).
+func mergeSorted(existing, additions []string) []string {
+	if len(additions) == 0 {
+		return existing
+	}
+	set := make(map[string]struct{}, len(existing)+len(additions))
+	out := make([]string, 0, len(existing)+len(additions))
+	for _, e := range existing {
+		if _, ok := set[e]; !ok {
+			set[e] = struct{}{}
+			out = append(out, e)
+		}
+	}
+	added := additions
+	sort.Strings(added)
+	for _, a := range added {
+		if _, ok := set[a]; !ok {
+			set[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// --- output ------------------------------------------------------------------
+
+func writeHeader(w io.Writer, confPath string, stats logStats, newFilters []string) {
+	fmt.Fprintln(w, "# Proposed Egress Eddie config generated by ee-configgen.")
+	fmt.Fprintf(w, "# Derived from %d rejected log entries across %d filter(s).\n", stats.rejected, stats.filtersSeen)
+	if confPath != "" {
+		fmt.Fprintf(w, "# Built on top of existing config: %s\n", confPath)
+	}
+	fmt.Fprintln(w, "#")
+	fmt.Fprintln(w, "# REVIEW BEFORE USE. Allowing a domain that was blocked is a policy")
+	fmt.Fprintln(w, "# decision; this tool only reports what would have to be allowed for the")
+	fmt.Fprintln(w, "# observed traffic to succeed. It does not judge whether it should be.")
+	if len(newFilters) > 0 {
+		fmt.Fprintln(w, "#")
+		fmt.Fprintln(w, "# The following filters appeared only in the logs and were created new.")
+		fmt.Fprintln(w, "# Their listenPort is set to 0, which is INVALID; set each to the nfqueue")
+		fmt.Fprintln(w, "# listen port you steer that filter's traffic to before use:")
+		for _, name := range newFilters {
+			fmt.Fprintf(w, "#   - %q\n", name)
+		}
+	}
+	fmt.Fprintln(w, "")
+}
+
+// arrayKeyRE matches an inline, single-line array assignment produced by the
+// TOML encoder, e.g. `  allowedDomains = ["a", "b"]`, capturing the leading
+// indent, the key, and the raw contents between the brackets.
+var arrayKeyRE = regexp.MustCompile(`^(\s*)([A-Za-z0-9_]+) = \[(.*)\]\s*$`)
+
+// prettifyArrays rewrites every inline, non-empty array assignment in the
+// encoded TOML into a multi-line array with one element per line. BurntSushi
+// emits arrays inline on a single line and offers no option to wrap them, so we
+// expand them here for readability. allowedTargets elements additionally get a
+// trailing "# from <parents>" comment naming the parent domain(s) each target
+// was resolved under (targets already present in the input config, which have
+// no recorded provenance, are left un-commented). Trailing commas and element
+// comments are both valid TOML, so the result still parses.
+func prettifyArrays(tomlText string, provenance map[string]map[string][]string) string {
+	lines := strings.Split(tomlText, "\n")
+	out := make([]string, 0, len(lines))
+	curFilter := ""
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		if rest, ok := strings.CutPrefix(trimmed, "name = "); ok {
+			if name, err := strconv.Unquote(rest); err == nil {
+				curFilter = name
+			}
+		}
+
+		m := arrayKeyRE.FindStringSubmatch(line)
+		if m == nil {
+			out = append(out, line)
+			continue
+		}
+		indent, key, inner := m[1], m[2], m[3]
+		elements := arrayElements(inner)
+		if len(elements) == 0 {
+			// Empty or non-string array (nothing to wrap); leave it inline.
+			out = append(out, line)
+			continue
+		}
+
+		var comments map[string][]string
+		if key == "allowedTargets" {
+			comments = provenance[curFilter]
+		}
+		out = append(out, renderArray(indent, key, elements, comments)...)
+	}
+
+	return strings.Join(out, "\n")
+}
+
+// arrayElements extracts each double-quoted element (quotes included) from the
+// contents between an inline array's brackets. Every array the config encodes
+// is an array of strings, so scanning for quoted spans is sufficient; a
+// non-string array yields no elements and is left untouched by the caller.
+func arrayElements(inner string) []string {
+	var items []string
+	for i := 0; i < len(inner); {
+		if inner[i] != '"' {
+			i++
+			continue
+		}
+		start := i
+		i++ // consume opening quote
+		for i < len(inner) {
+			if inner[i] == '\\' {
+				i += 2
+				continue
+			}
+			if inner[i] == '"' {
+				i++ // consume closing quote
+				break
+			}
+			i++
+		}
+		items = append(items, inner[start:i])
+	}
+	return items
+}
+
+// renderArray formats a multi-line array for key. If comments is non-nil, each
+// element whose unquoted value has an entry gets a trailing "# from <parents>"
+// comment.
+func renderArray(indent, key string, elements []string, comments map[string][]string) []string {
+	lines := make([]string, 0, len(elements)+2)
+	lines = append(lines, indent+key+" = [")
+	for _, e := range elements {
+		elem := indent + "  " + e + ","
+		if comments != nil {
+			if v, err := strconv.Unquote(e); err == nil {
+				if parents := comments[v]; len(parents) > 0 {
+					elem += " # from " + strings.Join(parents, ", ")
+				}
+			}
+		}
+		lines = append(lines, elem)
+	}
+	lines = append(lines, indent+"]")
+	return lines
+}
+
+func writeSummary(w io.Writer, findings map[string]*filterFindings, stats logStats) {
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "=== ee-configgen summary ===")
+	fmt.Fprintf(w, "log lines read:        %d\n", stats.lines)
+	fmt.Fprintf(w, "JSON lines parsed:     %d\n", stats.parsed)
+	fmt.Fprintf(w, "unparseable lines:     %d\n", stats.skippedLines)
+	fmt.Fprintf(w, "rejected entries:      %d\n", stats.rejected)
+	fmt.Fprintf(w, "filters with activity: %d\n", stats.filtersSeen)
+
+	for _, ff := range sortedFindings(findings) {
+		var domains, targets []*candidate
+		for _, c := range ff.candidates {
+			if c.target {
+				targets = append(targets, c)
+			} else {
+				domains = append(domains, c)
+			}
+		}
+		sortCandidates(domains)
+		sortCandidates(targets)
+
+		fmt.Fprintf(w, "\nfilter %q:\n", ff.name)
+		if len(domains) > 0 {
+			fmt.Fprintf(w, "  domains to allow (%d):\n", len(domains))
+			for _, c := range domains {
+				fmt.Fprintf(w, "    %s  (blocked %d time(s))\n", c.name, c.count)
+				fmt.Fprintf(w, "        sources: %s\n", formatSources(c.sources))
+			}
+		}
+		if len(targets) > 0 {
+			fmt.Fprintf(w, "  targets to allow (%d):\n", len(targets))
+			for _, c := range targets {
+				fmt.Fprintf(w, "    %s  (blocked %d time(s))\n", c.name, c.count)
+				if parents := sortedKeys(c.parents); len(parents) > 0 {
+					fmt.Fprintf(w, "        parent domain(s): %s\n", strings.Join(parents, ", "))
+				}
+				fmt.Fprintf(w, "        sources: %s\n", formatSources(c.sources))
+			}
+		}
+		if len(ff.notes) > 0 {
+			fmt.Fprintf(w, "  needs manual attention (%d):\n", len(ff.notes))
+			for _, n := range sortedNotes(ff.notes) {
+				fmt.Fprintf(w, "    %s  (blocked %d time(s))\n", n.text, n.count)
+				fmt.Fprintf(w, "        sources: %s\n", formatSources(n.sources))
+			}
+		}
+	}
+}
+
+// formatSources renders a per-client hit breakdown like
+// "10.78.60.242 (x5), 10.78.60.243 (x2)", most hits first. It returns
+// "unknown" if no source IP was ever recorded (e.g. older logs without the
+// "conn.src" field).
+func formatSources(sources map[string]int) string {
+	if len(sources) == 0 {
+		return "unknown"
+	}
+	ips := make([]string, 0, len(sources))
+	for ip := range sources {
+		ips = append(ips, ip)
+	}
+	sort.Slice(ips, func(i, j int) bool {
+		if sources[ips[i]] != sources[ips[j]] {
+			return sources[ips[i]] > sources[ips[j]]
+		}
+		return ips[i] < ips[j]
+	})
+	parts := make([]string, len(ips))
+	for i, ip := range ips {
+		parts[i] = fmt.Sprintf("%s (x%d)", ip, sources[ip])
+	}
+	return strings.Join(parts, ", ")
+}
+
+func sortCandidates(cs []*candidate) {
+	sort.Slice(cs, func(i, j int) bool { return cs[i].name < cs[j].name })
+}
+
+func sortedNotes(m map[string]*note) []*note {
+	out := make([]*note, 0, len(m))
+	for _, n := range m {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].count != out[j].count {
+			return out[i].count > out[j].count
+		}
+		return out[i].text < out[j].text
+	})
+	return out
+}

@@ -67,54 +67,6 @@ func createResponse(req *dns.Msg, rcode uint16) *dns.Msg {
 	return resp
 }
 
-func stripPrefixLabels(domain string) (string, int) {
-	if domain == "" {
-		return "", 0
-	}
-
-	var numFound int
-	if domain[0] != '_' {
-		return domain, 0
-	}
-
-	idx, end := dnsutil.Next(domain, 0)
-	if end {
-		return domain, 0
-	}
-	numFound++
-
-	// max number of prefixed labels for all record types we support
-	// is 2, but we want to know if more than 2 prefix labels were
-	// found
-	for range 2 {
-		if domain[idx] != '_' {
-			break
-		}
-
-		i, end := dnsutil.Next(domain, idx)
-		if end {
-			break
-		}
-
-		idx = i
-		numFound++
-	}
-
-	return domain[idx:], numFound
-}
-
-// prepareDomainName removes a trailing dot and lowercases the domain
-// name so it can be matched case-insensitively.
-func prepareDomainName(domain string) string {
-	if domain == "" {
-		return ""
-	}
-	if domain[len(domain)-1] == '.' {
-		domain = domain[:len(domain)-1]
-	}
-	return strings.ToLower(domain)
-}
-
 func opcodeToString(qOpcode uint8) string {
 	opcodeName, ok := lowerOpcodeStrings[qOpcode]
 	if ok {

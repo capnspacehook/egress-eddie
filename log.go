@@ -13,6 +13,10 @@ import (
 // dnsFields returns a list of fields for a zap logger that describes
 // a DNS packet.
 func dnsFields(dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
+	if dnsMsg == nil {
+		return nil
+	}
+
 	var fields []zap.Field
 	if fullDNSLogging {
 		fields = append(fields,
