@@ -113,7 +113,7 @@ func (e *nftEnforcer) addIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[ne
 	ipv6Elems := make([]nftables.SetElement, 0, len(ipv6ToAllow))
 	for ip, ttl := range ipv6ToAllow {
 		if ttl == 0 {
-			return fmt.Errorf("IPv4 address %s has a zero TTL", ip)
+			return fmt.Errorf("IPv6 address %s has a zero TTL", ip)
 		}
 
 		ipv6Elems = append(ipv6Elems, nftables.SetElement{
@@ -485,6 +485,13 @@ func (f *filter) newErrorGate() *errorGate {
 	return &errorGate{permissive: f.permissiveMode}
 }
 
+func (f *filter) finalError(errGate *errorGate) error {
+	if f.permissiveMode && !errGate.empty() {
+		return disallowedError(errGate)
+	}
+	return nil
+}
+
 // TODO: handle permissive mode
 func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
 	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
@@ -529,10 +536,10 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 					logger.Info("request rejected", f.dropReasonFields(err, req)...)
 				}
 
-				// if the message is malformed let the client know
+				// if the request is malformed let the client know
 				// unless the disallowed action is to drop, then honor
 				// that
-				if errors.Is(filterErr, errMalformed) && f.opts.action != drop {
+				if resp == nil && f.opts.action != drop && errors.Is(filterErr, errMalformed) {
 					rcode = dns.RcodeFormatError
 				} else {
 					switch f.opts.action {
@@ -614,9 +621,6 @@ func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	if err != nil && errGate.stop(err) {
 		return resp, disallowedError(err)
 	}
-	if err := f.handleAnswers(ipv4ToAllow, ipv6ToAllow, allowedTargets); err != nil {
-		return resp, serveFailError(err)
-	}
 
 	if udpUpstream {
 		// restore the request and response IDs and names so logs will be
@@ -628,12 +632,16 @@ func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	if err := f.prepareResponse(ri, req, resp, isUDP); err != nil {
 		return resp, serveFailError(err)
 	}
-
-	if f.permissiveMode && !errGate.empty() {
-		return resp, disallowedError(errGate)
+	// don't handle answers if the response is not success
+	if resp.Rcode != dns.RcodeSuccess {
+		return resp, f.finalError(errGate)
 	}
 
-	return resp, nil
+	if err := f.handleAnswers(ipv4ToAllow, ipv6ToAllow, allowedTargets); err != nil {
+		return resp, serveFailError(err)
+	}
+
+	return resp, f.finalError(errGate)
 }
 
 func (f *filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, error) {
@@ -748,15 +756,17 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) (map[netip.Addr]uint32, map[netip.Addr]uint32, map[string]uint32, error) {
 	errGate := f.newErrorGate()
 
-	// confirm that the request and response ID and question matches
+	// validate the response and compare it to the request
 	if err := f.compareReqResp(reqInfo, resp, udpUpstream); err != nil {
 		if errGate.stop(err) {
 			return nil, nil, nil, errGate
 		}
 	}
 
-	// allow DNS response if there are no answers
-	if len(resp.Answer) == 0 {
+	// allow DNS response if there are no answers or the response code
+	// isn't success; in this case the answers will be stripped so we
+	// don't need to validate them
+	if len(resp.Answer) == 0 || resp.Rcode != dns.RcodeSuccess {
 		return nil, nil, nil, errGate.result()
 	}
 
@@ -807,14 +817,10 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	// if we sent the response upstream over UDP the case was randomized
 	// in the question name and we want to match exactly; otherwise the
 	// case must be matched case insensitively
-	if udpUpstream {
-		if reqInfo.Name != respQHdr.Name {
-			return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
-		}
-	} else {
-		if !strings.EqualFold(reqInfo.Name, respQHdr.Name) {
-			return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
-		}
+	if udpUpstream && reqInfo.Name != respQHdr.Name {
+		return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
+	} else if !strings.EqualFold(reqInfo.Name, respQHdr.Name) {
+		return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
 	}
 
 	return nil
@@ -1092,6 +1098,12 @@ func (f *filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 		// required so strip it as well
 		resp.Ns = resp.Ns[:0]
 		return
+	} else {
+		// if the response does not have a success rcode, strip answers that
+		// the client doesn't need to know about; a response with a non
+		// success rcode and answers is legal, for instance a CNAME chain
+		// ending with a dead target should return NXDOMAIN
+		resp.Answer = resp.Answer[:0]
 	}
 	if len(resp.Ns) == 0 {
 		return

@@ -2,8 +2,10 @@ package egresseddie
 
 import (
 	"flag"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,7 +14,11 @@ import (
 	"pgregory.net/rapid"
 )
 
-var debugLogging = flag.Bool("debug-log", false, "enable debug logging in tests")
+var (
+	debugLogging = flag.Bool("debug-log", false, "enable debug logging in tests")
+
+	returnedRcodes = []uint16{dns.RcodeSuccess, dns.RcodeFormatError, dns.RcodeRefused, dns.RcodeServerFailure}
+)
 
 func createLogger(t rapid.TB) *zap.Logger {
 	t.Helper()
@@ -90,7 +96,7 @@ func FuzzHandler(f *testing.F) {
 		f.Fatalf("checking config: %v", err)
 	}
 
-	servers, err := createServers(logger, config, false, false)
+	servers, err := createServers(logger, config, false, *debugLogging)
 	if err != nil {
 		f.Fatalf("creating servers: %v", err)
 	}
@@ -100,15 +106,16 @@ func FuzzHandler(f *testing.F) {
 	var w mockResponseWriter
 
 	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream bool) {
-		reqMsg := &dns.Msg{Data: reqBytes}
-		reqMsg.Options = dns.MsgOptionUnpackQuestion
-		if err := reqMsg.Unpack(); err != nil {
+		req := &dns.Msg{Data: reqBytes}
+		// matches how dns.Server unpacks requests
+		req.Options = dns.MsgOptionUnpackQuestion
+		if err := req.Unpack(); err != nil {
 			t.SkipNow()
 		}
 
-		respMsg := &dns.Msg{Data: respBytes}
-		respMsg.Options = dns.MsgOptionUnpack
-		if err := respMsg.Unpack(); err != nil {
+		resp := &dns.Msg{Data: respBytes}
+		resp.Options = dns.MsgOptionUnpack
+		if err := resp.Unpack(); err != nil {
 			t.SkipNow()
 		}
 
@@ -117,42 +124,87 @@ func FuzzHandler(f *testing.F) {
 			upstream = "udp"
 		}
 		w.reset(upstream)
-		sender.prepare(upstream, false, false, bogusResp)
+		sender.prepare(upstream, true, true, resp)
 		me.clear()
 
-		filter.handleRequest(t.Context(), logger, &w, reqMsg)
+		filter.handleRequest(t.Context(), logger, &w, req)
 
 		if !sender.called && me.len() != 0 {
 			t.Fatalf("no response sent but %d IPs allowed", me.len())
 		}
 
-		resp, err := w.response()
+		sentResp, err := w.response()
 		if err != nil {
 			return
 		}
 
-		if !sender.called && resp.Rcode == dns.RcodeSuccess {
+		// if the request was never forwarded upstream we should never
+		// recieve a successful response
+		if !sender.called && sentResp.Rcode == dns.RcodeSuccess {
 			t.Fatal("unexpected success response sent without upstream hit")
 		}
-		if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeFormatError && resp.Rcode != dns.RcodeRefused {
-			t.Fatalf("unexpected response rcode: %d", resp.Rcode)
-		}
-		if resp.Rcode != dns.RcodeSuccess {
-			return
+		// if a response was received with a success rcode, only a few
+		// rcodes should ever be returned
+		if sender.called && resp.Rcode == dns.RcodeSuccess && !slices.Contains(returnedRcodes, sentResp.Rcode) {
+			t.Fatalf("unexpected response rcode: %d", sentResp.Rcode)
 		}
 
-		var wantAllowedIPs int
-		for _, rr := range resp.Answer {
-			switch rr.(type) {
-			case *dns.A:
-				wantAllowedIPs++
-			case *dns.AAAA:
-				wantAllowedIPs++
-			default:
+		// pseudo and additional records should always be stripped out
+		if len(sentResp.Pseudo) > 0 {
+			t.Fatalf("unexpected pseudo records in response: %d", len(sentResp.Pseudo))
+		}
+		if len(sentResp.Extra) > 0 {
+			t.Fatalf("unexpected extra records in response: %d", len(sentResp.Extra))
+		}
+		// authority records should only be in responses when the
+		// response has a non success rcode, otherwise they should
+		// be stripped out
+		if sentResp.Rcode == dns.RcodeSuccess && len(sentResp.Ns) > 0 {
+			t.Fatalf("unexpected authority records in response: %d", len(sentResp.Ns))
+		}
+		// answer records should only be in responses when the response
+		// has a success rcode, otherwise they should be stripped out
+		if sentResp.Rcode != dns.RcodeSuccess && len(sentResp.Answer) > 0 {
+			t.Fatalf("unexpected answer records in response: %d", len(sentResp.Answer))
+		}
+
+		if sentResp.Rcode == dns.RcodeSuccess {
+			if len(sentResp.Answer) != len(resp.Answer) {
+				t.Fatalf("response has %d answers, expected %d", len(sentResp.Answer), len(resp.Answer))
 			}
+			for i, rr := range sentResp.Answer {
+				rr.Header().TTL = 0
+				if !dns.Equal(rr, resp.Answer[i]) {
+					t.Fatalf("response answer %d does not match expected answer: want %+v got %+v", i, rr, resp.Answer[i])
+				}
+			}
+		}
 
-			if wantAllowedIPs != me.len() {
-				t.Fatalf("wrong number of allowed IPs: want %d got %d", wantAllowedIPs, me.len())
+		// if the response has a non-success rcode, no IPs should be allowed
+		wantAllowedIPs := make(map[netip.Addr]struct{})
+		if sentResp.Rcode == dns.RcodeSuccess {
+			for _, rr := range sentResp.Answer {
+				switch ans := rr.(type) {
+				case *dns.A:
+					wantAllowedIPs[ans.Addr] = struct{}{}
+				case *dns.AAAA:
+					wantAllowedIPs[ans.Addr] = struct{}{}
+				default:
+				}
+			}
+		}
+		if len(wantAllowedIPs) != me.len() {
+			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(wantAllowedIPs), me.len())
+		}
+		for ip := range wantAllowedIPs {
+			if ip.Is4() {
+				if _, ok := me.ipv4[ip]; !ok {
+					t.Fatalf("IPv4 %s is not allowed", ip)
+				}
+			} else {
+				if _, ok := me.ipv6[ip]; !ok {
+					t.Fatalf("IPv6 %s is not allowed", ip)
+				}
 			}
 		}
 	})

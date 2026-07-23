@@ -121,7 +121,7 @@ func testFilterState(t *rapid.T) {
 
 	// Build the filter but never start the DNS servers; requests are handed
 	// straight to handleRequest with a mock ResponseWriter.
-	servers, err := createServers(logger, config, false, true)
+	servers, err := createServers(logger, config, false, *debugLogging)
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
@@ -156,37 +156,35 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 	reqMsg := genRequestMsg(t)
 	// The filter validates the request struct directly, so evaluate the oracle
 	// against it before handleRequest mutates it (randomize/restore, packing).
-	reaches, reqOc := m.requestOutcome(reqMsg)
+	reaches, reqOc := m.requestOutcome(t, reqMsg)
 
+	var genRcode uint16
 	var expected outcome
 	if reaches {
 		respMsg := genResponseMsg(t, reqMsg)
+		genRcode = respMsg.Rcode
 
-		var toggleQNameCase bool
-		if udpUpstream && rapid.IntRange(0, 4).Draw(t, "toggleQNameCase") == 0 {
-			toggleQNameCase = true
-		}
 		var mismatchID bool
 		if rapid.IntRange(0, 4).Draw(t, "mismatchID") == 0 {
 			mismatchID = true
 		}
+		var mismatchQName bool
+		if udpUpstream && rapid.IntRange(0, 4).Draw(t, "mismatchQName") == 0 {
+			mismatchQName = true
+		}
 
 		// Compute and apply the model against the answer records before the
 		// filter mutates their TTLs in place.
-		respOc := m.responseOutcome(reqMsg, respMsg)
-		if respOc == outAccept {
-			if mismatchID || (udpUpstream && toggleQNameCase) {
-				respOc = outActionRcode
-			} else {
-				m.applyAnswers(respMsg.Answer)
-			}
+		respOc := m.responseOutcome(t, reqMsg, respMsg, mismatchID, mismatchQName, udpUpstream)
+		if respOc == outAccept && respMsg.Rcode == dns.RcodeSuccess {
+			m.applyAnswers(respMsg.Answer)
 		}
 		expected = respOc
 
-		sender.prepare(upstream, mismatchID, toggleQNameCase, respMsg)
+		sender.prepare(upstream, !mismatchID, !mismatchQName, respMsg)
 	} else {
 		// the resolver shouldn't be hit; give it a benign recipe just in case.
-		sender.prepare(upstream, false, false, bogusResp)
+		sender.prepare(upstream, true, true, bogusResp)
 		expected = reqOc
 	}
 
@@ -198,6 +196,10 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 	}
 
 	wantRcode := expectedRcode(expected, action)
+	if wantRcode == dns.RcodeSuccess {
+		wantRcode = genRcode
+	}
+
 	if resp.Rcode != wantRcode {
 		t.Fatalf("rcode: want %s got %s", rcodeToString(wantRcode), rcodeToString(resp.Rcode))
 	}
@@ -360,6 +362,9 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 	if rapid.IntRange(0, 4).Draw(t, "setResponse") == 0 {
 		resp.Response = true
 	}
+	if rapid.IntRange(0, 4).Draw(t, "randomRcode") == 0 {
+		resp.Rcode = genRcode(t)
+	}
 	if rapid.IntRange(0, 4).Draw(t, "mismatchOpcode") == 0 {
 		resp.Opcode = genOpcode(t)
 	}
@@ -377,7 +382,7 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 		qHdr.Class = reqQHdr.Class
 
 		if rapid.IntRange(0, 4).Draw(t, "mismatchQName") == 0 {
-			qHdr.Name = disallowedDomain
+			qHdr.Name = genName(t, genBaseName(t), qType)
 		}
 		if rapid.IntRange(0, 4).Draw(t, "mismatchClass") == 0 {
 			qHdr.Class = genClass(t)
@@ -563,6 +568,18 @@ func toggleAlternating(s string) string {
 		}
 	}
 	return string(b)
+}
+
+func genRcode(t *rapid.T) uint16 {
+	return rapid.SampledFrom([]uint16{
+		dns.RcodeSuccess, dns.RcodeFormatError, dns.RcodeServerFailure,
+		dns.RcodeNameError, dns.RcodeNotImplemented, dns.RcodeRefused,
+		dns.RcodeYXDomain, dns.RcodeYXRrset, dns.RcodeNXRrset,
+		dns.RcodeNotAuth, dns.RcodeNotZone, dns.RcodeBadSig,
+		dns.RcodeBadVers, dns.RcodeBadKey, dns.RcodeBadTime,
+		dns.RcodeBadMode, dns.RcodeBadName, dns.RcodeBadAlg,
+		dns.RcodeBadTrunc, dns.RcodeBadCookie,
+	}).Draw(t, "rcode")
 }
 
 func genOpcode(t *rapid.T) uint8 {

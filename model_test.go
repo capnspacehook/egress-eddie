@@ -10,6 +10,7 @@ import (
 
 	"code.dny.dev/ssrf"
 	"codeberg.org/miekg/dns"
+	"pgregory.net/rapid"
 )
 
 // outcome is the observable result of a single request/response exchange, as
@@ -106,33 +107,41 @@ func wellFormedName(n string) bool {
 // requestOutcome mirrors (*filter).validateRequest in non-permissive mode: it
 // returns whether the request reaches the upstream resolver and, if not, the
 // outcome the client should observe.
-func (m *model) requestOutcome(msg *dns.Msg) (reaches bool, oc outcome) {
-	if len(msg.Question) == 0 {
+func (m *model) requestOutcome(t *rapid.T, req *dns.Msg) (reaches bool, oc outcome) {
+	if len(req.Question) == 0 {
+		t.Log("request has no questions")
 		return false, outFormErr
 	}
-	if msg.Response || len(msg.Answer) > 0 || len(msg.Ns) > 0 {
-		return false, outFormErr
-	}
-	if len(msg.Question) > 1 {
+	if len(req.Question) > 1 {
+		t.Log("request has more than one question")
 		return false, outActionRcode
 	}
-	if len(msg.Extra) > 0 {
+	if req.Response || len(req.Answer) > 0 || len(req.Ns) > 0 {
+		t.Log("request is not a request")
+		return false, outFormErr
+	}
+	if len(req.Extra) > 0 {
+		t.Log("request has extra records")
 		return false, outActionRcode
 	}
 
-	q := msg.Question[0]
+	q := req.Question[0]
 	h := q.Header()
-	if msg.Opcode != dns.OpcodeQuery {
+	if req.Opcode != dns.OpcodeQuery {
+		t.Log("request opcode is not QUERY")
 		return false, outActionRcode
 	}
 	if h.Class != dns.ClassINET {
+		t.Log("request question class is not INET")
 		return false, outActionRcode
 	}
 	qtype := dns.RRToType(q)
 	if !slices.Contains(allowedRRTypes, qtype) {
+		t.Logf("request question type %s is not allowed", rrTypeToString(qtype))
 		return false, outActionRcode
 	}
 	if !m.validateName(qtype, h.Name) {
+		t.Log("request question name is not allowed")
 		return false, outActionRcode
 	}
 
@@ -142,33 +151,55 @@ func (m *model) requestOutcome(msg *dns.Msg) (reaches bool, oc outcome) {
 // responseOutcome mirrors (*filter).validateResponse for a response built from
 // the given recipe. udpUpstream selects the exact vs case-insensitive question
 // name comparison. It assumes the request already reached the resolver.
-func (m *model) responseOutcome(req, resp *dns.Msg) outcome {
+func (m *model) responseOutcome(t *rapid.T, req, resp *dns.Msg, mismatchID, mismatchQName, udpUpstream bool) outcome {
+	if mismatchID {
+		t.Log("response ID does not match request ID")
+		return outActionRcode
+	}
 	if len(resp.Question) == 0 {
-		return outFormErr
+		t.Log("response has no questions")
+		return outActionRcode
 	}
 	if len(resp.Question) > 1 {
+		t.Log("response has more than one question")
 		return outActionRcode
 	}
 	if !resp.Response {
+		t.Log("response is not a response")
 		return outActionRcode
 	}
 	if req.Opcode != resp.Opcode {
+		t.Logf("request and response opcodes do not match: %s != %s", opcodeToString(req.Opcode), opcodeToString(resp.Opcode))
 		return outActionRcode
 	}
 
 	reqQType := dns.RRToType(req.Question[0])
 	respQType := dns.RRToType(resp.Question[0])
 	if reqQType != respQType {
+		t.Logf("request and response question types do not match: %s != %s", rrTypeToString(reqQType), rrTypeToString(respQType))
 		return outActionRcode
 	}
 
-	reqClass := req.Question[0].Header().Class
-	respClass := resp.Question[0].Header().Class
-	if reqClass != respClass {
+	reqQHdr := req.Question[0].Header()
+	respQHdr := resp.Question[0].Header()
+
+	if udpUpstream && reqQHdr.Name != respQHdr.Name && mismatchQName {
+		t.Logf("request and response question names do not match: %s != %s", reqQHdr.Name, respQHdr.Name)
+		return outActionRcode
+	} else if !strings.EqualFold(reqQHdr.Name, respQHdr.Name) {
+		t.Logf("request and response question names do not match: %s != %s", reqQHdr.Name, respQHdr.Name)
+		return outActionRcode
+	}
+	if reqQHdr.Class != respQHdr.Class {
+		t.Logf("request and response question classes do not match: %s != %s", classToString(reqQHdr.Class), classToString(respQHdr.Class))
 		return outActionRcode
 	}
 
-	if m.answersValid(resp.Answer, reqClass) {
+	if resp.Rcode != dns.RcodeSuccess {
+		return outAccept
+	}
+
+	if m.answersValid(t, resp.Answer, reqQHdr.Class) {
 		return outAccept
 	}
 	return outActionRcode
@@ -240,22 +271,25 @@ func (m *model) targetAllowed(target string) bool {
 // answersValid mirrors (*filter).validateAnswers, including the in-order
 // allowedTargets accumulation that lets an earlier RR's target authorize a
 // later RR's owner. It never mutates the model.
-func (m *model) answersValid(answers []dns.RR, reqClass uint16) bool {
+func (m *model) answersValid(t *rapid.T, answers []dns.RR, reqClass uint16) bool {
 	accumulated := make(map[string]bool)
 
 	for _, a := range answers {
 		h := a.Header()
 		if h.Class != reqClass {
+			t.Logf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqClass))
 			return false
 		}
 		rrType := dns.RRToType(a)
 		if !slices.Contains(allowedRRTypes, rrType) {
+			t.Logf("disallowed RR type %s for answer", rrTypeToString(rrType))
 			return false
 		}
 
 		owner := norm(h.Name)
 		if !accumulated[owner] {
 			if !m.validateName(rrType, h.Name) {
+				t.Logf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(rrType))
 				return false
 			}
 		}
@@ -265,16 +299,20 @@ func (m *model) answersValid(answers []dns.RR, reqClass uint16) bool {
 			switch ans := a.(type) {
 			case *dns.A:
 				if !ans.Addr.Is4() {
+					t.Logf("IP address %s in A answer is not an IPv4 address", ans.Addr)
 					return false
 				}
 				if m.addrChecker.SafeAddr(ans.Addr) != nil {
+					t.Logf("disallowed IPv4 address %s in A answer", ans.Addr)
 					return false
 				}
 			case *dns.AAAA:
 				if !ans.Addr.Is6() || ans.Addr.Is4In6() {
+					t.Logf("IP address %s in AAAA answer is not an IPv6 address", ans.Addr)
 					return false
 				}
 				if m.addrChecker.SafeAddr(ans.Addr) != nil {
+					t.Logf("disallowed IPv6 address %s in AAAA answer", ans.Addr)
 					return false
 				}
 			}
@@ -284,6 +322,7 @@ func (m *model) answersValid(answers []dns.RR, reqClass uint16) bool {
 			continue
 		}
 		if !m.targetAllowed(target) {
+			t.Logf("target domain name %q in answer is not allowed", target)
 			return false
 		}
 		accumulated[norm(target)] = true

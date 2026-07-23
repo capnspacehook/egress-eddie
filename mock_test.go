@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"codeberg.org/miekg/dns"
 	"go.uber.org/zap"
@@ -82,17 +83,17 @@ type mockSender struct {
 	transport string
 	called    bool
 
-	mismatchID      bool
-	toggleQNameCase bool
-	resp            *dns.Msg
+	matchID    bool
+	matchQName bool
+	resp       *dns.Msg
 }
 
 // TODO: allow to inject an error to test for SRVFAIL
 // prepare configures the sender for the next exchange and resets called.
-func (m *mockSender) prepare(transport string, mismatchID, toggleQNameCase bool, resp *dns.Msg) {
+func (m *mockSender) prepare(transport string, matchID, matchQName bool, resp *dns.Msg) {
 	m.transport = transport
-	m.mismatchID = mismatchID
-	m.toggleQNameCase = toggleQNameCase
+	m.matchID = matchID
+	m.matchQName = matchQName
 	m.resp = resp
 	m.called = false
 }
@@ -105,17 +106,19 @@ func (m *mockSender) SendRequest(_ context.Context, req *dns.Msg) (*dns.Msg, err
 	}
 	resp := m.resp
 
-	resp.ID = req.ID
-	if m.mismatchID {
-		resp.ID = req.ID + 1
+	resp.ID = req.ID + 1
+	if m.matchID {
+		resp.ID = req.ID
 	}
 
+	// handle question name case randomization when the upstream
+	// transport is over UDP
 	if len(resp.Question) > 0 {
-		qName := req.Question[0].Header().Name
-		if m.toggleQNameCase {
-			qName = toggleAlternating(qName)
+		reqQName := req.Question[0].Header().Name
+		respQName := resp.Question[0].Header().Name
+		if m.matchQName && m.transport == "udp" && strings.EqualFold(reqQName, respQName) {
+			resp.Question[0].Header().Name = req.Question[0].Header().Name
 		}
-		resp.Question[0].Header().Name = qName
 	}
 
 	if shouldWriteDNSPackets {
