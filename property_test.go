@@ -4,7 +4,6 @@ package egresseddie
 // reviewed by a human.
 
 import (
-	"context"
 	"net/netip"
 	"strings"
 	"testing"
@@ -56,12 +55,17 @@ var (
 	// from the tagged pools. wellFormedName consults this instead of calling
 	// validDomainName, keeping the oracle independent of the code under test.
 	nameValidity = map[string]bool{}
+
+	bogusResp = dns.NewMsg(disallowedDomain, dns.TypeTXT)
 )
 
 func init() {
 	for _, n := range append(append([]taggedName{}, wellFormedNames...), malformedNames...) {
 		nameValidity[norm(n.name)] = n.wellFormed
 	}
+
+	bogusResp.Response = true
+	bogusResp.Answer = []dns.RR{&dns.TXT{Hdr: *bogusResp.Question[0].Header(), TXT: rdata.TXT{Txt: []string{"v=spf1"}}}}
 }
 
 func TestFilterProperties(t *testing.T) {
@@ -117,7 +121,7 @@ func testFilterState(t *rapid.T) {
 
 	// Build the filter but never start the DNS servers; requests are handed
 	// straight to handleRequest with a mock ResponseWriter.
-	servers, err := createServers(logger, config, false, false)
+	servers, err := createServers(logger, config, false, true)
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
@@ -125,10 +129,11 @@ func testFilterState(t *rapid.T) {
 
 	f := &servers[0].filter
 	m := newModel(f.addrChecker, f.opts.minTTLSecs, f.opts.maxTTLSecs)
+	w := new(mockResponseWriter)
 
 	t.Repeat(map[string]func(*rapid.T){
 		"exchange": func(t *rapid.T) {
-			exchange(t, logger, m, me, sender, f, action)
+			exchange(t, logger, m, me, sender, w, f, action)
 		},
 	})
 }
@@ -138,7 +143,7 @@ func testFilterState(t *rapid.T) {
 // the mock upstream return a generated response, and asserts the response
 // rcode, whether the resolver was hit, and the enforcer / allowedTargets state
 // all match the model.
-func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender *mockSender, f *filter, action disallowedAction) {
+func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender *mockSender, w *mockResponseWriter, f *filter, action disallowedAction) {
 	network := "udp"
 	if rapid.Bool().Draw(t, "tcpClient") {
 		network = "tcp"
@@ -155,24 +160,42 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 
 	var expected outcome
 	if reaches {
-		recipe := genResponseRecipe(t)
+		respMsg := genResponseMsg(t, reqMsg)
+
+		var toggleQNameCase bool
+		if udpUpstream && rapid.IntRange(0, 4).Draw(t, "toggleQNameCase") == 0 {
+			toggleQNameCase = true
+		}
+		var mismatchID bool
+		if rapid.IntRange(0, 4).Draw(t, "mismatchID") == 0 {
+			mismatchID = true
+		}
+
 		// Compute and apply the model against the answer records before the
 		// filter mutates their TTLs in place.
-		respOc := m.responseOutcome(recipe, udpUpstream, dns.ClassINET)
+		respOc := m.responseOutcome(reqMsg, respMsg)
 		if respOc == outAccept {
-			m.applyAnswers(recipe.answer)
+			if mismatchID || (udpUpstream && toggleQNameCase) {
+				respOc = outActionRcode
+			} else {
+				m.applyAnswers(respMsg.Answer)
+			}
 		}
-		sender.prepare(upstream, recipe)
 		expected = respOc
+
+		sender.prepare(upstream, mismatchID, toggleQNameCase, respMsg)
 	} else {
 		// the resolver shouldn't be hit; give it a benign recipe just in case.
-		sender.prepare(upstream, &respRecipe{})
+		sender.prepare(upstream, false, false, bogusResp)
 		expected = reqOc
 	}
 
-	w := &mockResponseWriter{network: network}
-	f.handleRequest(context.Background(), logger, w, reqMsg)
-	resp := w.response()
+	w.reset(upstream)
+	f.handleRequest(t.Context(), logger, w, reqMsg)
+	resp, err := w.response()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	wantRcode := expectedRcode(expected, action)
 	if resp.Rcode != wantRcode {
@@ -285,6 +308,8 @@ func overlapsAny(p netip.Prefix, allowed []netip.Prefix) bool {
 // question is written). The response-side ">1 question" check is covered
 // separately via faultExtraQuestion.
 func genRequestMsg(t *rapid.T) *dns.Msg {
+	t.Log("generating request")
+
 	msg := new(dns.Msg)
 	msg.ID = uint16(rapid.IntRange(0, 0xffff).Draw(t, "id"))
 	msg.Opcode = dns.OpcodeQuery
@@ -296,19 +321,17 @@ func genRequestMsg(t *rapid.T) *dns.Msg {
 		msg.Response = true
 		msg.Question = []dns.RR{genQuestion(t)}
 	case 2:
-		msg.Opcode = dns.OpcodeStatus
+		msg.Opcode = genOpcode(t)
 		msg.Question = []dns.RR{genQuestion(t)}
 	case 3:
 		q := genQuestion(t)
 		msg.Question = []dns.RR{q}
 		msg.Answer = []dns.RR{genAnswerRR(t, q.Header().Name)}
 	case 4:
-		q := genQuestion(t)
-		msg.Question = []dns.RR{q}
+		msg.Question = []dns.RR{genQuestion(t)}
 		msg.Ns = genNoiseRRs(t, "reqNs")
 	case 5:
-		q := genQuestion(t)
-		msg.Question = []dns.RR{q}
+		msg.Question = []dns.RR{genQuestion(t)}
 		msg.Extra = genNoiseRRs(t, "reqExtra")
 	default:
 		msg.Question = []dns.RR{genQuestion(t)}
@@ -328,21 +351,41 @@ func genQuestion(t *rapid.T) dns.RR {
 
 // --- response generation ---------------------------------------------------
 
-// genResponseRecipe draws the upstream reply for a forwarded request: an
-// optional single compare-level fault plus an answer chain where each RR's
-// target becomes the next RR's owner, mirroring real CNAME/SRV chains so the
-// in-order allowedTargets accumulation is tested. Authority and additional
-// sections are poisoned so a regression that acts on them shows up.
-func genResponseRecipe(t *rapid.T) *respRecipe {
-	r := &respRecipe{
-		fault: rapid.SampledFrom([]respFault{
-			faultNone, faultNone, faultNone, faultNone,
-			faultDropQuestion, faultExtraQuestion, faultID,
-			faultNameDifferent, faultNameCase, faultClass, faultType, faultOpcode,
-		}).Draw(t, "respFault"),
+func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
+	t.Log("generating response")
+
+	resp := &dns.Msg{
+		MsgHeader: req.MsgHeader,
 	}
-	if r.fault == faultNameDifferent {
-		r.wrongDomain = disallowedDomain
+	if rapid.IntRange(0, 4).Draw(t, "setResponse") == 0 {
+		resp.Response = true
+	}
+	if rapid.IntRange(0, 4).Draw(t, "mismatchOpcode") == 0 {
+		resp.Opcode = genOpcode(t)
+	}
+
+	if rapid.IntRange(0, 6).Draw(t, "noQuestions") != 0 {
+		qType := dns.RRToType(req.Question[0])
+		if rapid.IntRange(0, 6).Draw(t, "mismatchQType") == 0 {
+			qType = genQType(t)
+		}
+
+		reqQHdr := req.Question[0].Header()
+		q := dns.TypeToRR[qType]()
+		qHdr := q.Header()
+		qHdr.Name = reqQHdr.Name
+		qHdr.Class = reqQHdr.Class
+
+		if rapid.IntRange(0, 4).Draw(t, "mismatchQName") == 0 {
+			qHdr.Name = disallowedDomain
+		}
+		if rapid.IntRange(0, 4).Draw(t, "mismatchClass") == 0 {
+			qHdr.Class = genClass(t)
+		}
+
+		if rapid.IntRange(0, 4).Draw(t, "extraQuestion") == 0 {
+			resp.Question = append(resp.Question, genQuestion(t))
+		}
 	}
 
 	n := rapid.IntRange(0, 3).Draw(t, "nAnswers")
@@ -351,22 +394,23 @@ func genResponseRecipe(t *rapid.T) *respRecipe {
 	}).Draw(t, "firstOwner")
 	for range n {
 		rr := genAnswerRR(t, genCase(t, owner))
-		r.answer = append(r.answer, rr)
+		resp.Answer = append(resp.Answer, rr)
 		if target, targetBearing := rrTarget(rr); targetBearing && target != "" && target != "." {
 			owner = norm(target)
 		}
 	}
 
 	if rapid.IntRange(0, 2).Draw(t, "addAuthority") == 0 {
-		r.ns = genNoiseRRs(t, "ns")
+		resp.Ns = genNoiseRRs(t, "ns")
 	}
 	if rapid.IntRange(0, 2).Draw(t, "addAdditional") == 0 {
-		r.extra = genNoiseRRs(t, "extra")
+		resp.Extra = genNoiseRRs(t, "extra")
 	}
 
-	return r
+	return resp
 }
 
+// TODO: add SOA and TXT records as well
 // genNoiseRRs draws records for the Authority (Ns) and Additional (Extra)
 // sections. The filter validates and acts on the Answer section only and
 // strips Ns/Extra from successful responses, so these must be completely inert.
@@ -519,6 +563,13 @@ func toggleAlternating(s string) string {
 		}
 	}
 	return string(b)
+}
+
+func genOpcode(t *rapid.T) uint8 {
+	return rapid.SampledFrom([]uint8{
+		dns.OpcodeQuery, dns.OpcodeIQuery, dns.OpcodeStatus,
+		dns.OpcodeNotify, dns.OpcodeUpdate, dns.OpcodeStateful,
+	}).Draw(t, "opcode")
 }
 
 // genQType draws a qtype: mostly supported, sometimes TXT (unsupported answer

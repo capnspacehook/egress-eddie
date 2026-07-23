@@ -773,9 +773,6 @@ func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, udpU
 }
 
 func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) error {
-	if reqInfo.ID != resp.ID {
-		return errors.New("request and response IDs do not match")
-	}
 	if len(resp.Question) == 0 {
 		return fmt.Errorf("%w: no questions in response", errMalformed)
 	}
@@ -783,6 +780,12 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 		// drop DNS responses with more than one question; this is
 		// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
 		return fmt.Errorf("%d questions in response, expected 1", len(resp.Question))
+	}
+	if reqInfo.ID != resp.ID {
+		return errors.New("request and response IDs do not match")
+	}
+	if !resp.Response {
+		return errors.New("request sent as response")
 	}
 
 	// the response question should match the request's question

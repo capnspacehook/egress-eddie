@@ -142,23 +142,33 @@ func (m *model) requestOutcome(msg *dns.Msg) (reaches bool, oc outcome) {
 // responseOutcome mirrors (*filter).validateResponse for a response built from
 // the given recipe. udpUpstream selects the exact vs case-insensitive question
 // name comparison. It assumes the request already reached the resolver.
-func (m *model) responseOutcome(r *respRecipe, udpUpstream bool, reqClass uint16) outcome {
-	switch r.fault {
-	case faultDropQuestion:
+func (m *model) responseOutcome(req, resp *dns.Msg) outcome {
+	if len(resp.Question) == 0 {
 		return outFormErr
-	case faultID, faultExtraQuestion, faultClass, faultType, faultOpcode, faultNameDifferent:
+	}
+	if len(resp.Question) > 1 {
 		return outActionRcode
-	case faultNameCase:
-		// a case-only difference is a mismatch only under the exact match
-		// used for UDP upstreams; otherwise EqualFold treats it as equal.
-		if udpUpstream {
-			return outActionRcode
-		}
-	default:
-		// faultNone: no compare-level fault, fall through to answer validation.
+	}
+	if !resp.Response {
+		return outActionRcode
+	}
+	if req.Opcode != resp.Opcode {
+		return outActionRcode
 	}
 
-	if m.answersValid(r.answer, reqClass) {
+	reqQType := dns.RRToType(req.Question[0])
+	respQType := dns.RRToType(resp.Question[0])
+	if reqQType != respQType {
+		return outActionRcode
+	}
+
+	reqClass := req.Question[0].Header().Class
+	respClass := resp.Question[0].Header().Class
+	if reqClass != respClass {
+		return outActionRcode
+	}
+
+	if m.answersValid(resp.Answer, reqClass) {
 		return outAccept
 	}
 	return outActionRcode

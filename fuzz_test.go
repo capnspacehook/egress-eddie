@@ -1,15 +1,14 @@
 package egresseddie
 
 import (
-	"context"
 	"flag"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
-	"github.com/florianl/go-nfqueue/v2"
+	"codeberg.org/miekg/dns"
 	"go.uber.org/zap"
-	"golang.org/x/sys/unix"
 	"pgregory.net/rapid"
 )
 
@@ -29,107 +28,132 @@ func createLogger(t rapid.TB) *zap.Logger {
 	return logger
 }
 
-// FuzzVerdicts sends random packet bytes to all filters (DNS request,
-// response and traffic) and verifies that the filters never panic and
-// always return an accept or drop verdict.
-func FuzzVerdicts(f *testing.F) {
-	packetDir := filepath.Join("testdata", "dnsPackets")
-	entries, err := os.ReadDir(packetDir)
+func FuzzHandler(f *testing.F) {
+	packetDir := filepath.Join("testdata", "dns_packets")
+	requestDir := filepath.Join(packetDir, "requests")
+	requestFiles, err := os.ReadDir(requestDir)
 	if err != nil {
-		f.Fatalf("error reading directory: %v", err)
+		f.Fatalf("error reading request packets directory: %v", err)
+	}
+	responseDir := filepath.Join(packetDir, "responses")
+	responseFiles, err := os.ReadDir(responseDir)
+	if err != nil {
+		f.Fatalf("error reading response packets directory: %v", err)
+	}
+	if len(requestFiles) != len(responseFiles) {
+		f.Fatalf("request and response directories have different number of files")
 	}
 
-	for i, entry := range entries {
-		if entry.IsDir() {
-			continue
+	for i := range requestFiles {
+		reqFile := requestFiles[i]
+		respFile := responseFiles[i]
+		if reqFile.IsDir() || respFile.IsDir() {
+			f.Fatalf("request and response files must be regular files")
 		}
 
-		path := filepath.Join(packetDir, entry.Name())
-		b, err := os.ReadFile(path)
+		reqPath := filepath.Join(requestDir, reqFile.Name())
+		reqBytes, err := os.ReadFile(reqPath)
 		if err != nil {
-			f.Fatalf("error reading file: %v", err)
+			f.Fatalf("error reading request packet file: %v", err)
 		}
 
-		f.Add(b, uint8(i%stateRelatedReply), false)
-		f.Add(b, uint8(i%stateRelatedReply), true)
+		respPath := filepath.Join(responseDir, respFile.Name())
+		respBytes, err := os.ReadFile(respPath)
+		if err != nil {
+			f.Fatalf("error reading response packet file: %v", err)
+		}
+
+		f.Add(reqBytes, respBytes, false)
+		f.Add(reqBytes, respBytes, true)
 	}
 
 	logger := createLogger(f)
-	cb := []byte(`
-dnsResponseQueue = 1
 
-[[filters]]
-name = "fuzz"
-dnsQueue = 1000
-allowAnswersFor = "1s"
-allowedDomains = [
-	"foo",
-	"bar",
-	"baz.barf",
-	"*.domain.org",
-	"num[2-7].bers.lab",
-]`)
+	me := newMockEnforcer()
+	sender := &mockSender{}
 
-	config, err := parseConfigBytes(cb)
+	config := &Config{
+		TableName: "egress-eddie",
+		Filters: []FilterOptions{{
+			Name:             "fuzz",
+			ListenPort:       53,
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{allowedDomain, "bar", "baz.barf", "*.domain.org", "num[2-7].bers.lab"},
+			AllowedTargets:   []string{allowedTarget},
+		}},
+		sender:          sender,
+		enforcerCreator: func(*FilterOptions) (enforcer, error) { return me, nil },
+	}
+	if err := checkConfig(config); err != nil {
+		f.Fatalf("checking config: %v", err)
+	}
+
+	servers, err := createServers(logger, config, false, false)
 	if err != nil {
-		f.Fatalf("error parsing config: %v", err)
+		f.Fatalf("creating servers: %v", err)
 	}
+	f.Cleanup(func() { closeServers(servers) })
 
-	initMockEnforcers()
-	config.enforcerCreator = newMockEnforcer
-	config.sender = &mockSender{}
+	filter := &servers[0].filter
+	var w mockResponseWriter
 
-	ctx, cancel := context.WithCancel(f.Context())
-	f.Cleanup(cancel)
-
-	filters, err := CreateFilters(ctx, logger, config, false, true)
-	if err != nil {
-		f.Fatalf("error creating filters: %v", err)
-	}
-	filters.Start()
-
-	dnsQueues := []uint16{
-		config.Filters[0].DNSQueue,
-		config.DNSResponseQueue,
-	}
-
-	packetID := uint32(1)
-	f.Fuzz(func(t *testing.T, packet []byte, connState uint8, ipv6 bool) {
-		allowedIPsLen := filters.filters[0].allowedIPs.Len()
-		allowedTargetsLen := filters.filters[0].allowedTargets.Len()
-
-		hwProto := uint16(unix.ETH_P_IP)
-		if ipv6 {
-			hwProto = uint16(unix.ETH_P_IPV6)
+	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream bool) {
+		reqMsg := &dns.Msg{Data: reqBytes}
+		reqMsg.Options = dns.MsgOptionUnpackQuestion
+		if err := reqMsg.Unpack(); err != nil {
+			t.SkipNow()
 		}
 
-		for i, queue := range dnsQueues {
-			mockEnforcers[queue].hook(nfqueue.Attribute{
-				PacketID:   new(packetID),
-				CtInfo:     new(uint32(connState)),
-				HwProtocol: new(hwProto),
-				Payload:    new(packet),
-			})
+		respMsg := &dns.Msg{Data: respBytes}
+		respMsg.Options = dns.MsgOptionUnpack
+		if err := respMsg.Unpack(); err != nil {
+			t.SkipNow()
+		}
 
-			// only DNS response filter should add IPs or domains
-			if i != 1 {
-				if filters.filters[0].allowedIPs.Len() > allowedIPsLen {
-					t.Errorf("queue %d added an IP", queue)
-				}
-				if filters.filters[0].allowedTargets.Len() > allowedTargetsLen {
-					t.Errorf("queue %d added a domain", queue)
-				}
+		upstream := "tcp"
+		if udpUpstream {
+			upstream = "udp"
+		}
+		w.reset(upstream)
+		sender.prepare(upstream, false, false, bogusResp)
+		me.clear()
+
+		filter.handleRequest(t.Context(), logger, &w, reqMsg)
+
+		if !sender.called && me.len() != 0 {
+			t.Fatalf("no response sent but %d IPs allowed", me.len())
+		}
+
+		resp, err := w.response()
+		if err != nil {
+			return
+		}
+
+		if !sender.called && resp.Rcode == dns.RcodeSuccess {
+			t.Fatal("unexpected success response sent without upstream hit")
+		}
+		if resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeFormatError && resp.Rcode != dns.RcodeRefused {
+			t.Fatalf("unexpected response rcode: %d", resp.Rcode)
+		}
+		if resp.Rcode != dns.RcodeSuccess {
+			return
+		}
+
+		var wantAllowedIPs int
+		for _, rr := range resp.Answer {
+			switch rr.(type) {
+			case *dns.A:
+				wantAllowedIPs++
+			case *dns.AAAA:
+				wantAllowedIPs++
+			default:
 			}
 
-			verdict, ok := mockEnforcers[queue].verdicts[packetID]
-			if !ok {
-				t.Fatalf("packet did not receive a verdict")
+			if wantAllowedIPs != me.len() {
+				t.Fatalf("wrong number of allowed IPs: want %d got %d", wantAllowedIPs, me.len())
 			}
-			if verdict != nfqueue.NfAccept && verdict != nfqueue.NfDrop {
-				t.Fatalf("unexpected verdict %d", verdict)
-			}
-
-			delete(mockEnforcers[queue].verdicts, packetID)
 		}
 	})
 }

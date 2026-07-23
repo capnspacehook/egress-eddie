@@ -5,16 +5,23 @@ package egresseddie
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 
 	"codeberg.org/miekg/dns"
-	"codeberg.org/miekg/dns/dnsutil"
 	"go.uber.org/zap"
 )
+
+// enable to expand the fuzzing seed corpus
+const shouldWriteDNSPackets = false
 
 // mockEnforcer is an enforcer that records the IPs and TTLs it was asked to
 // allow instead of writing them to nftables sets. It panics if an IP is added
@@ -59,43 +66,13 @@ func (m *mockEnforcer) snapshot() map[netip.Addr]uint32 {
 	return out
 }
 
-// respFault is a single deliberate flaw injected into an upstream response to
-// exercise a response validation branch. At most one is applied per response.
-type respFault int
+func (m *mockEnforcer) len() int {
+	return len(m.ipv4) + len(m.ipv6)
+}
 
-const (
-	faultNone respFault = iota
-	// faultDropQuestion sends a response with no question (errMalformed).
-	faultDropQuestion
-	// faultExtraQuestion sends a response with two questions.
-	faultExtraQuestion
-	// faultID sends a response whose ID doesn't match the request.
-	faultID
-	// faultNameDifferent replaces the question name with a different domain.
-	faultNameDifferent
-	// faultNameCase re-cases the question name; a mismatch only under the
-	// exact comparison used for UDP upstreams.
-	faultNameCase
-	// faultClass sends a response whose question class doesn't match.
-	faultClass
-	// faultType sends a response whose question type doesn't match.
-	faultType
-	// faultOpcode sends a response whose opcode doesn't match.
-	faultOpcode
-)
-
-// respRecipe describes the upstream reply the mockSender returns for the next
-// forwarded request. The answer/authority/additional records are built in the
-// test goroutine; the question is correlated to the actually-forwarded request
-// at send time (so it matches even after the filter randomizes the ID and 0x20
-// case of a UDP upstream request), then a single optional fault is applied.
-type respRecipe struct {
-	answer []dns.RR
-	ns     []dns.RR
-	extra  []dns.RR
-
-	fault       respFault
-	wrongDomain string // used by faultNameDifferent
+func (m *mockEnforcer) clear() {
+	clear(m.ipv4)
+	clear(m.ipv6)
 }
 
 // mockSender is an in-process resolve.DNSSender. It returns a response built
@@ -104,76 +81,46 @@ type respRecipe struct {
 type mockSender struct {
 	transport string
 	called    bool
-	recipe    *respRecipe
+
+	mismatchID      bool
+	toggleQNameCase bool
+	resp            *dns.Msg
 }
 
+// TODO: allow to inject an error to test for SRVFAIL
 // prepare configures the sender for the next exchange and resets called.
-func (m *mockSender) prepare(transport string, r *respRecipe) {
+func (m *mockSender) prepare(transport string, mismatchID, toggleQNameCase bool, resp *dns.Msg) {
 	m.transport = transport
-	m.recipe = r
+	m.mismatchID = mismatchID
+	m.toggleQNameCase = toggleQNameCase
+	m.resp = resp
 	m.called = false
 }
 
 func (m *mockSender) SendRequest(_ context.Context, req *dns.Msg) (*dns.Msg, error) {
 	m.called = true
 
-	r := m.recipe
-	if r == nil {
-		r = &respRecipe{}
-	}
 	if len(req.Question) == 0 {
 		return nil, errors.New("mockSender: forwarded request has no question")
 	}
+	resp := m.resp
 
-	q := req.Question[0]
-	reqType := dns.RRToType(q)
-	reqName := q.Header().Name
-	reqClass := q.Header().Class
-
-	resp := new(dns.Msg)
-	resp.Response = true
 	resp.ID = req.ID
-	resp.Opcode = req.Opcode
-
-	qType := reqType
-	qName := reqName
-	qClass := reqClass
-
-	switch r.fault {
-	case faultID:
+	if m.mismatchID {
 		resp.ID = req.ID + 1
-	case faultNameDifferent:
-		qName = dnsutil.Fqdn(r.wrongDomain)
-	case faultNameCase:
-		qName = toggleAlternating(reqName)
-	case faultClass:
-		qClass = dns.ClassCHAOS
-	case faultType:
-		qType = otherQType(reqType)
-	case faultOpcode:
-		resp.Opcode = dns.OpcodeStatus
-	default:
-		// faultNone / faultDropQuestion / faultExtraQuestion don't touch the
-		// question fields; they're handled by the question section switch below.
 	}
 
-	qRR := dns.TypeToRR[qType]()
-	qh := qRR.Header()
-	qh.Name = qName
-	qh.Class = qClass
-
-	switch r.fault {
-	case faultDropQuestion:
-		resp.Question = nil
-	case faultExtraQuestion:
-		resp.Question = []dns.RR{qRR, extraQuestionRR()}
-	default:
-		resp.Question = []dns.RR{qRR}
+	if len(resp.Question) > 0 {
+		qName := req.Question[0].Header().Name
+		if m.toggleQNameCase {
+			qName = toggleAlternating(qName)
+		}
+		resp.Question[0].Header().Name = qName
 	}
 
-	resp.Answer = r.answer
-	resp.Ns = r.ns
-	resp.Extra = r.extra
+	if shouldWriteDNSPackets {
+		writeDNSPackets(req, resp)
+	}
 
 	return resp, nil
 }
@@ -182,21 +129,31 @@ func (m *mockSender) TransportType() string {
 	return m.transport
 }
 
-// otherQType returns an allowed question type different from t so the response
-// question type mismatch branch is exercised.
-func otherQType(t uint16) uint16 {
-	if t == dns.TypeA {
-		return dns.TypeAAAA
-	}
-	return dns.TypeA
-}
+// writeDNSPackets writes the packed request and response bytes to disk
+// for use in building a seed corpus for fuzzing.
+func writeDNSPackets(req, resp *dns.Msg) {
+	p := filepath.Join("testdata", "dns_packets")
 
-func extraQuestionRR() dns.RR {
-	rr := dns.TypeToRR[dns.TypeA]()
-	h := rr.Header()
-	h.Name = dnsutil.Fqdn(allowedDomain)
-	h.Class = dns.ClassINET
-	return rr
+	if err := req.Pack(); err != nil {
+		return
+	}
+	if err := resp.Pack(); err != nil {
+		return
+	}
+	// build the filename from a hash of both so that the seed corpus
+	// can be built with the original request and response pairs
+	sum := sha256.Sum256(slices.Concat(req.Data, resp.Data))
+	hexHash := hex.EncodeToString(sum[:])
+
+	reqPath := filepath.Join(p, "requests", hexHash)
+	if err := os.WriteFile(reqPath, req.Data, 0o644); err != nil {
+		panic(err)
+	}
+
+	respPath := filepath.Join(p, "responses", hexHash)
+	if err := os.WriteFile(respPath, resp.Data, 0o644); err != nil {
+		panic(err)
+	}
 }
 
 // mockResponseWriter is a dns.ResponseWriter that captures the response the
@@ -206,6 +163,11 @@ func extraQuestionRR() dns.RR {
 type mockResponseWriter struct {
 	network string
 	written []byte
+}
+
+func (w *mockResponseWriter) reset(network string) {
+	w.network = network
+	w.written = w.written[:0]
 }
 
 func (w *mockResponseWriter) Write(p []byte) (int, error) {
@@ -235,13 +197,13 @@ func (w *mockResponseWriter) Hijack()               {}
 // response unpacks the captured reply. Msg.WriteTo (used via io.Copy against a
 // non-*net.UDPConn writer) length-prefixes the packed message with a uint16, so
 // strip those two bytes before unpacking.
-func (w *mockResponseWriter) response() *dns.Msg {
+func (w *mockResponseWriter) response() (*dns.Msg, error) {
 	if len(w.written) < 2 {
-		panic("mockResponseWriter: no response written")
+		return nil, errors.New("mockResponseWriter: no response written")
 	}
 	msg := &dns.Msg{Data: w.written[2:]}
 	if err := msg.Unpack(); err != nil {
-		panic(fmt.Sprintf("mockResponseWriter: unpacking response: %v", err))
+		return nil, fmt.Errorf("mockResponseWriter: unpacking response: %w", err)
 	}
-	return msg
+	return msg, nil
 }
