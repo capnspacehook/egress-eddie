@@ -212,7 +212,7 @@ func (m *model) responseOutcome(t *rapid.T, req, resp *dns.Msg, mismatchID, mism
 		return outAccept
 	}
 
-	if m.answersValid(t, resp.Answer, reqQHdr.Class) {
+	if m.answersValid(t, req, resp.Answer) {
 		return outAccept
 	}
 	return outActionRcode
@@ -284,8 +284,12 @@ func (m *model) targetAllowed(target string) bool {
 // answersValid mirrors (*filter).validateAnswers, including the in-order
 // allowedTargets accumulation that lets an earlier RR's target authorize a
 // later RR's owner. It never mutates the model.
-func (m *model) answersValid(t *rapid.T, answers []dns.RR, reqClass uint16) bool {
+func (m *model) answersValid(t *rapid.T, req *dns.Msg, answers []dns.RR) bool {
 	accumulated := make(map[string]bool)
+	reqQHdr := req.Question[0].Header()
+	reqClass := reqQHdr.Class
+	reqQName := reqQHdr.Name
+	reqQType := dns.RRToType(req.Question[0])
 
 	for _, a := range answers {
 		h := a.Header()
@@ -293,16 +297,19 @@ func (m *model) answersValid(t *rapid.T, answers []dns.RR, reqClass uint16) bool
 			t.Logf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqClass))
 			return false
 		}
-		rrType := dns.RRToType(a)
-		if !slices.Contains(allowedRRTypes, rrType) {
-			t.Logf("disallowed RR type %s for answer", rrTypeToString(rrType))
+		ansRRType := dns.RRToType(a)
+		if !slices.Contains(allowedRRTypes, ansRRType) {
+			t.Logf("disallowed RR type %s for answer", rrTypeToString(ansRRType))
 			return false
 		}
 
-		owner := norm(h.Name)
-		if !accumulated[owner] {
+		rrType := ansRRType
+		if strings.EqualFold(reqQName, h.Name) {
+			rrType = reqQType
+		}
+		if !accumulated[norm(h.Name)] {
 			if !m.validateName(rrType, h.Name) {
-				t.Logf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(rrType))
+				t.Logf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))
 				return false
 			}
 		}

@@ -465,10 +465,15 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 		}
 	}
 
-	n := rapid.IntRange(0, 3).Draw(t, "nAnswers")
-	owner := rapid.SampledFrom([]string{
+	possibleOwnerNames := []string{
 		allowedDomain, allowedTarget, disallowedDomain, chainDomainA,
-	}).Draw(t, "firstOwner")
+	}
+	if len(req.Question) > 0 {
+		possibleOwnerNames = append(possibleOwnerNames, req.Question[0].Header().Name)
+	}
+
+	n := rapid.IntRange(0, 3).Draw(t, "nAnswers")
+	owner := rapid.SampledFrom(possibleOwnerNames).Draw(t, "firstOwner")
 	for range n {
 		rr := genAnswerRR(t, genCase(t, owner))
 		resp.Answer = append(resp.Answer, rr)
@@ -611,7 +616,11 @@ func genTarget(t *rapid.T) string {
 	if rapid.IntRange(0, 8).Draw(t, "targetShape") == 0 {
 		return "." // root domain is allowed
 	}
-	return dnsutil.Fqdn(genCase(t, genBaseName(t)))
+	base := genBaseName(t)
+	// set the qtype to 0 to hit the default case were no prefixes
+	// are common
+	target := genPrefixLabels(t, prefixCountsFor(t, 0)) + base
+	return dnsutil.Fqdn(genCase(t, target))
 }
 
 // --- name generation -------------------------------------------------------

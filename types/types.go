@@ -14,7 +14,8 @@ type RequestInfo struct {
 	OriginalID   uint16
 	OriginalName string
 
-	ID     uint16
+	ID uint16
+	// Name is the raw question name from the request, fully qualified.
 	Name   string
 	Type   uint16
 	Opcode uint8

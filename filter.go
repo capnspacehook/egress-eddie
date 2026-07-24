@@ -857,24 +857,32 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg) (ipv4
 				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
 			}
 		}
-		rrType := dns.RRToType(a)
-		if !slices.Contains(allowedRRTypes, rrType) {
-			if errGate.stop(fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(rrType))) {
+		ansRRType := dns.RRToType(a)
+		if !slices.Contains(allowedRRTypes, ansRRType) {
+			if errGate.stop(fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(ansRRType))) {
 				return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
 			}
 		}
 
-		// if the owner name is a target from a previous allowed RR it's
-		// safe to allow it
+		// if the owner name matches the question name it's safe to
+		// gate on the question's RR type for prefix stripping; this
+		// allows CNAME responses with prefix labels from SRV requests
+		// for example
+		rrType := ansRRType
+		if strings.EqualFold(reqInfo.Name, h.Name) {
+			rrType = reqInfo.Type
+		}
+		// if the owner name is a target from a previously allowed RR
+		// it's safe to allow it
 		if _, ok := allowedTargets[PrepareDomainName(h.Name)]; !ok {
 			ok, err := f.validateName(rrType, h.Name)
 			if err != nil {
-				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(rrType), err)) {
+				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
 					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
 				}
 			}
 			if !ok {
-				if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(rrType))) {
+				if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))) {
 					return ipv4ToAllow, ipv6ToAllow, allowedTargets, errGate
 				}
 			}
