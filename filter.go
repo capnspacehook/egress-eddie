@@ -31,8 +31,7 @@ import (
 
 const listPortSetName = "ee-listen-ports"
 
-// this must be kept up to date with the type switches in
-// validateDNSAnswers and handleAnswers
+// this must be kept up to date with the type switches in validateAnswers
 var (
 	allowedRRTypes = []uint16{
 		dns.TypeA,

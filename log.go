@@ -17,7 +17,7 @@ func dnsFields(dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
 		return nil
 	}
 
-	var fields []zap.Field
+	fields := make([]zap.Field, 0, 3)
 	if fullDNSLogging {
 		fields = append(fields,
 			zap.Uint16("id", dnsMsg.ID),
@@ -60,9 +60,9 @@ func dnsFields(dnsMsg *dns.Msg, fullDNSLogging bool) []zap.Field {
 		}
 
 		fields = append(fields, zap.Strings("flags", flags))
-		if dnsMsg.Response {
-			fields = append(fields, zap.String("resp-code", rcodeToString(dnsMsg.Rcode)))
-		}
+	}
+	if dnsMsg.Response {
+		fields = append(fields, zap.String("resp-code", rcodeToString(dnsMsg.Rcode)))
 	}
 
 	if len(dnsMsg.Question) > 0 {
@@ -183,7 +183,7 @@ func (r dnsRecord) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 			return err
 		}
 	case *dns.CNAME:
-		enc.AddString("name", rr.Target)
+		enc.AddString("target", rr.Target)
 	case *dns.CSYNC:
 		enc.AddUint32("serial", rr.Serial)
 		enc.AddUint16("flags", rr.Flags)
@@ -206,7 +206,7 @@ func (r dnsRecord) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 		enc.AddUint8("digest-type", rr.DigestType)
 		enc.AddString("digest", rr.Digest)
 	case *dns.DNAME:
-		enc.AddString("name", rr.Target)
+		enc.AddString("target", rr.Target)
 	case *dns.DNSKEY:
 		enc.AddUint16("flags", rr.Flags)
 		enc.AddUint8("protocol", rr.Protocol)
@@ -415,7 +415,7 @@ func (r dnsRecord) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 		enc.AddUint16("priority", rr.Priority)
 		enc.AddUint16("weight", rr.Weight)
 		enc.AddUint16("port", rr.Port)
-		enc.AddString("name", rr.Target)
+		enc.AddString("target", rr.Target)
 	case *dns.SSHFP:
 		enc.AddUint8("algorithm", rr.Algorithm)
 		enc.AddUint8("fp-type", rr.Type)
@@ -470,7 +470,7 @@ func (r dnsRecord) MarshalLogObject(enc zapcore.ObjectEncoder) error {
 	case *dns.URI:
 		enc.AddUint16("priority", rr.Priority)
 		enc.AddUint16("weight", rr.Weight)
-		enc.AddString("name", rr.Target)
+		enc.AddString("target", rr.Target)
 	case *dns.WALLET:
 		if err := enc.AddArray("data", dnsStrings(rr.Txt)); err != nil {
 			return err
