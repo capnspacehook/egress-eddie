@@ -111,7 +111,7 @@ type logAnswer struct {
 // candidate is a domain name that a filter would need to allow, along with why
 // we think so.
 type candidate struct {
-	name   string // normalized: lowercased, no trailing dot, prefix labels stripped
+	name   string // normalized: lowercased, no trailing dot, prefix labels stripped per RR type
 	target bool   // true => belongs in allowedTargets, false => allowedDomains
 	count  int    // number of log entries that hit this candidate (not reasons)
 	// sources counts, per client IP, how many log entries from that client hit
@@ -297,9 +297,10 @@ func parseLogs(r io.Reader) (map[string]*filterFindings, logStats, error) {
 // reasons on the same entry resolve to the same candidate or note, it is only
 // counted as a single hit (and a single hit from the entry's source IP).
 func (ff *filterFindings) ingest(e *logEntry) {
-	var qname string
+	var qname, qtype string
 	if len(e.Questions) > 0 {
 		qname = e.Questions[0].Name
+		qtype = e.Questions[0].Type
 	}
 	src := e.srcIP()
 
@@ -315,21 +316,30 @@ func (ff *filterFindings) ingest(e *logEntry) {
 		return
 	}
 	for _, reason := range reasons {
-		ff.ingestReason(reason, qname, src, seen)
+		ff.ingestReason(reason, qname, qtype, src, seen)
 	}
 }
 
-// ingestReason turns one rejection reason into a candidate or a note. seen is
-// the per-entry dedup set (see ingest).
-func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[string]struct{}) {
+// ingestReason turns one rejection reason into a candidate or a note. qtype is
+// the question's RR type (as Egress Eddie logged it), used to strip a name's
+// prefix labels only when Egress Eddie would have. seen is the per-entry dedup
+// set (see ingest).
+func (ff *filterFindings) ingestReason(reason, qname, qtype, src string, seen map[string]struct{}) {
 	quoted := firstQuoted(reason)
 
 	switch classifyReason(reason) {
-	case reasonQuestionDomain, reasonOwnerDomain:
-		ff.addCandidate(cmp.Or(quoted, qname), false, "", reason, src, seen)
+	case reasonQuestionDomain:
+		// The rejected name is the question; strip it the way Egress Eddie
+		// strips a name of this question type before matching it.
+		ff.addCandidate(cmp.Or(quoted, qname), false, "", qtype, "", reason, src, seen)
+	case reasonOwnerDomain:
+		// An answer's owner name; strip it the way Egress Eddie strips a name
+		// of that answer's RR type, which the reason names.
+		ff.addCandidate(cmp.Or(quoted, qname), false, "", answerRRType(reason), "", reason, src, seen)
 	case reasonTarget:
-		// The question domain is the parent the target was resolved under.
-		ff.addCandidate(quoted, true, qname, reason, src, seen)
+		// A target is matched verbatim by Egress Eddie (never prefix-stripped);
+		// the question domain is the parent it was resolved under.
+		ff.addCandidate(quoted, true, qname, "", qtype, reason, src, seen)
 	default:
 		// Not fixable by allowing a domain name (IP/CIDR denial, unsupported
 		// query type, malformed name, oversized message, etc.). Record it so
@@ -338,15 +348,17 @@ func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[strin
 		if ctx == "" {
 			ctx = "<no question>"
 		}
-		ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx)), reason, src, seen)
+		ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx, qtype)), reason, src, seen)
 	}
 }
 
 // addCandidate records a domain/target candidate. parent, if non-empty, is the
-// question domain a target was seen under. src is the client IP (may be ""),
-// and seen dedupes within a single log entry.
-func (ff *filterFindings) addCandidate(rawName string, target bool, parent, reason, src string, seen map[string]struct{}) {
-	name, ok := normalizeDomain(rawName)
+// question domain a target was seen under. nameType and parentType are the RR
+// types rawName and parent were seen as, controlling prefix-label stripping (see
+// normalizeDomain). src is the client IP (may be ""), and seen dedupes within a
+// single log entry.
+func (ff *filterFindings) addCandidate(rawName string, target bool, parent, nameType, parentType, reason, src string, seen map[string]struct{}) {
+	name, ok := normalizeDomain(rawName, nameType)
 	if !ok {
 		// A name we can't turn into a valid config entry; surface it as a note
 		// rather than silently dropping it.
@@ -369,7 +381,7 @@ func (ff *filterFindings) addCandidate(rawName string, target bool, parent, reas
 	// Record target provenance regardless of dedup; it's a set, so repeats are
 	// harmless and we want every parent a target appeared under.
 	if target {
-		if p, ok := normalizeDomain(parent); ok {
+		if p, ok := normalizeDomain(parent, parentType); ok {
 			c.parents[p] = struct{}{}
 		}
 	}
@@ -456,14 +468,22 @@ func firstQuoted(s string) string {
 	return s[i+1 : i+1+j]
 }
 
-// normalizeDomain strips any leading underscore-prefixed service/protocol
-// labels (as Egress Eddie does for SRV/HTTPS/SVCB before matching), then
-// lowercases and drops the trailing dot, then validates it looks like a domain
-// name usable in a config. It reuses Egress Eddie's own StripPrefixLabels and
-// PrepareDomainName so the normalization matches what the filter actually does.
-func normalizeDomain(name string) (string, bool) {
-	stripped, _ := egresseddie.StripPrefixLabels(strings.TrimSpace(name))
-	name = egresseddie.PrepareDomainName(stripped)
+// normalizeDomain turns a rejected name from a log into the domain a config
+// entry would need to hold to match it again. rrType is the RR type the name was
+// seen as (lowercased, the way Egress Eddie logs it), or "" for a name Egress
+// Eddie matches verbatim (an answer target). When Egress Eddie would have
+// stripped the name's leading underscore-prefixed service/protocol labels before
+// matching it (see stripsPrefixLabels), we strip them too; otherwise the name is
+// kept as-is, because a stripped entry would not match the traffic Egress Eddie
+// actually blocked. It then lowercases, drops the trailing dot and validates the
+// result, reusing Egress Eddie's own StripPrefixLabels, PrepareDomainName and
+// ValidDomainName so the normalization matches what the filter does.
+func normalizeDomain(name, rrType string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if stripsPrefixLabels(rrType) {
+		name, _ = egresseddie.StripPrefixLabels(name)
+	}
+	name = egresseddie.PrepareDomainName(name)
 	if name == "" {
 		return "", false
 	}
@@ -474,10 +494,43 @@ func normalizeDomain(name string) (string, bool) {
 	return name, true
 }
 
-// prepareName returns a normalized form of name for display, falling back to
-// def if it can't be normalized.
-func prepareName(name, def string) string {
-	if n, ok := normalizeDomain(name); ok {
+// stripsPrefixLabels reports whether Egress Eddie strips leading
+// underscore-prefixed service/protocol labels (e.g. "_sip._tcp") from a name of
+// the given RR type before matching it. It mirrors filter.go's validateName,
+// which strips only for SRV, HTTPS and SVCB; a name of any other type is matched
+// verbatim, so e.g. "_bogus.example.com" queried as A is blocked as-is and can't
+// be unblocked by allowing the bare parent.
+func stripsPrefixLabels(rrType string) bool {
+	switch rrType {
+	case "srv", "https", "svcb":
+		return true
+	default:
+		return false
+	}
+}
+
+// answerRRType returns the RR type Egress Eddie names in an answer-related
+// rejection reason ("... in answer of RR type <type> ..."), or "" if the reason
+// carries none. It lets an owner name be stripped the same way validateName
+// strips it, which depends on the answer's RR type rather than the question's.
+func answerRRType(reason string) string {
+	const marker = "of RR type "
+	i := strings.Index(reason, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := reason[i+len(marker):]
+	if end := strings.IndexAny(rest, " :"); end >= 0 {
+		return rest[:end]
+	}
+	return rest
+}
+
+// prepareName returns a normalized form of name (see normalizeDomain) for
+// display, falling back to def if it can't be normalized. rrType is the RR type
+// name was seen as.
+func prepareName(name, def, rrType string) string {
+	if n, ok := normalizeDomain(name, rrType); ok {
 		return n
 	}
 	return def
