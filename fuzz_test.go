@@ -75,8 +75,8 @@ func FuzzHandler(f *testing.F) {
 
 	logger := createLogger(f)
 
-	me := newMockEnforcer()
-	sender := &mockSender{}
+	me := NewMockEnforcer()
+	sender := &MockSender{}
 
 	config := &Config{
 		TableName: "egress-eddie",
@@ -90,20 +90,20 @@ func FuzzHandler(f *testing.F) {
 			AllowedTargets:   []string{allowedTarget},
 		}},
 		sender:          sender,
-		enforcerCreator: func(*FilterOptions) (enforcer, error) { return me, nil },
+		enforcerCreator: func(*FilterOptions) (Enforcer, error) { return me, nil },
 	}
 	if err := checkConfig(config); err != nil {
 		f.Fatalf("checking config: %v", err)
 	}
 
-	servers, err := createServers(logger, config, false, *debugLogging)
+	servers, err := CreateServers(logger, config, false, *debugLogging)
 	if err != nil {
 		f.Fatalf("creating servers: %v", err)
 	}
-	f.Cleanup(func() { closeServers(servers) })
+	f.Cleanup(func() { CloseServers(servers) })
 
 	filter := &servers[0].filter
-	var w mockResponseWriter
+	w := NewMockResponseWriter("mock")
 
 	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream bool) {
 		req := &dns.Msg{Data: reqBytes}
@@ -123,17 +123,17 @@ func FuzzHandler(f *testing.F) {
 		if udpUpstream {
 			upstream = "udp"
 		}
-		w.reset(upstream)
-		sender.prepare(upstream, true, true, resp, nil)
-		me.clear()
+		w.Reset(upstream)
+		sender.Prepare(upstream, true, true, resp, nil)
+		me.Clear()
 
-		filter.handleRequest(t.Context(), logger, &w, req)
+		filter.handleRequest(t.Context(), logger, w, req)
 
-		if !sender.called && me.len() != 0 {
-			t.Fatalf("no response sent but %d IPs allowed", me.len())
+		if !sender.called && me.Len() != 0 {
+			t.Fatalf("no response sent but %d IPs allowed", me.Len())
 		}
 
-		sentResp, err := w.response()
+		sentResp, err := w.Response()
 		if err != nil {
 			return
 		}
@@ -193,8 +193,8 @@ func FuzzHandler(f *testing.F) {
 				}
 			}
 		}
-		if len(wantAllowedIPs) != me.len() {
-			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(wantAllowedIPs), me.len())
+		if len(wantAllowedIPs) != me.Len() {
+			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(wantAllowedIPs), me.Len())
 		}
 		for ip := range wantAllowedIPs {
 			if ip.Is4() {

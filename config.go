@@ -69,7 +69,15 @@ type Config struct {
 	// enforcerCreator returns an enforcer that can allow IPs for a
 	// limited time; it can be overridden to allow tests to mock
 	// nftables sets.
-	enforcerCreator func(opts *FilterOptions) (enforcer, error)
+	enforcerCreator func(opts *FilterOptions) (Enforcer, error)
+}
+
+func (c *Config) SetSender(sender resolve.DNSSender) {
+	c.sender = sender
+}
+
+func (c *Config) SetEnforcerCreator(create func(opts *FilterOptions) (Enforcer, error)) {
+	c.enforcerCreator = create
 }
 
 type FilterOptions struct {
@@ -148,10 +156,10 @@ func ParseConfig(confPath string) (*Config, error) {
 		return nil, err
 	}
 
-	return parseConfigBytes(data)
+	return ParseConfigBytes(data)
 }
 
-func parseConfigBytes(cb []byte) (*Config, error) {
+func ParseConfigBytes(cb []byte) (*Config, error) {
 	var config Config
 
 	md, err := toml.Decode(string(cb), &config)

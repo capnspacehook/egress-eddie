@@ -90,8 +90,8 @@ func testFilterState(t *rapid.T) {
 	// are dropped so the config passes checkConfig's overlap check.
 	allowedCIDRs, disallowedCIDRs := drawAnswerCIDRs(t)
 
-	me := newMockEnforcer()
-	sender := &mockSender{}
+	me := NewMockEnforcer()
+	sender := &MockSender{}
 
 	maxPossibleTTL := (24 * time.Hour) / time.Second
 	minTTL := rapid.UintRange(1, uint(maxPossibleTTL)).Draw(t, "minTTL")
@@ -113,7 +113,7 @@ func testFilterState(t *rapid.T) {
 			DisallowedAnswerCIDRs: disallowedCIDRs,
 		}},
 		sender:          sender,
-		enforcerCreator: func(*FilterOptions) (enforcer, error) { return me, nil },
+		enforcerCreator: func(*FilterOptions) (Enforcer, error) { return me, nil },
 	}
 	if err := checkConfig(config); err != nil {
 		t.Fatalf("checking config: %v", err)
@@ -121,15 +121,15 @@ func testFilterState(t *rapid.T) {
 
 	// Build the filter but never start the DNS servers; requests are handed
 	// straight to handleRequest with a mock ResponseWriter.
-	servers, err := createServers(logger, config, false, *debugLogging)
+	servers, err := CreateServers(logger, config, false, *debugLogging)
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
-	t.Cleanup(func() { closeServers(servers) })
+	t.Cleanup(func() { CloseServers(servers) })
 
 	f := &servers[0].filter
 	m := newModel(f.addrChecker, f.opts.minTTLSecs, f.opts.maxTTLSecs)
-	w := new(mockResponseWriter)
+	w := NewMockResponseWriter("mock")
 
 	t.Repeat(map[string]func(*rapid.T){
 		"exchange": func(t *rapid.T) {
@@ -143,7 +143,7 @@ func testFilterState(t *rapid.T) {
 // the mock upstream return a generated response, and asserts the response
 // rcode, whether the resolver was hit, and the enforcer / allowedTargets state
 // all match the model.
-func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender *mockSender, w *mockResponseWriter, f *filter, action disallowedAction) {
+func exchange(t *rapid.T, logger *zap.Logger, m *model, me *MockEnforcer, sender *MockSender, w *MockResponseWriter, f *filter, action disallowedAction) {
 	network := "udp"
 	if rapid.Bool().Draw(t, "tcpClient") {
 		network = "tcp"
@@ -178,7 +178,7 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 		// the enforcer. Either one surfaces to the client as SERVFAIL.
 		var sendErr error
 		if rapid.IntRange(0, 9).Draw(t, "senderError") == 0 {
-			sendErr = errUpstream
+			sendErr = ErrUpstream
 		}
 
 		// Compute and apply the model against the answer and authority records
@@ -191,9 +191,9 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 		// silently inert and would leave the failure path unexercised.
 		enforcerFails := accepted && answersHaveIPs(respMsg.Answer) &&
 			rapid.IntRange(0, 6).Draw(t, "enforcerError") == 0
-		me.setErr(nil)
+		me.SetErr(nil)
 		if enforcerFails {
-			me.setErr(errEnforcer)
+			me.SetErr(ErrEnforcer)
 		}
 
 		switch {
@@ -212,17 +212,17 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 			expected = respOc
 		}
 
-		sender.prepare(upstream, !mismatchID, !mismatchQName, respMsg, sendErr)
+		sender.Prepare(upstream, !mismatchID, !mismatchQName, respMsg, sendErr)
 	} else {
 		// the resolver shouldn't be hit; give it a benign recipe just in case.
-		me.setErr(nil)
-		sender.prepare(upstream, true, true, bogusResp, nil)
+		me.SetErr(nil)
+		sender.Prepare(upstream, true, true, bogusResp, nil)
 		expected = reqOc
 	}
 
-	w.reset(upstream)
+	w.Reset(upstream)
 	f.handleRequest(t.Context(), logger, w, reqMsg)
-	resp, err := w.response()
+	resp, err := w.Response()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,8 +252,8 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 	assertTargets(t, m, f)
 }
 
-func assertEnforcer(t *rapid.T, m *model, me *mockEnforcer) {
-	got := me.snapshot()
+func assertEnforcer(t *rapid.T, m *model, me *MockEnforcer) {
+	got := me.Snapshot()
 	if len(got) != len(m.allowedIPs) {
 		t.Fatalf("enforcer IP count: want %d got %d", len(m.allowedIPs), len(got))
 	}

@@ -1,0 +1,744 @@
+package main
+
+// NOTE: This file is mostly AI generated and was cleaned up and
+// reviewed by a human.
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
+	"codeberg.org/miekg/dns/rdata"
+	"github.com/BurntSushi/toml"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"pgregory.net/rapid"
+
+	egresseddie "github.com/capnspacehook/egress-eddie"
+)
+
+// canaryDomain is queried by every scenario and can never be allowed by a
+// generated starting config, so a run that proposes nothing is always a
+// failure rather than traffic that happened to already be permitted.
+const canaryDomain = "canary.test"
+
+// answerTTL is the TTL of every generated answer. It sits inside the default
+// minTTL/maxTTL window so clamping never changes it.
+const answerTTL = 300
+
+var (
+	// Patterns a generated starting config allows. Everything else a scenario
+	// queries has to be learned from Egress Eddie's logs.
+	seedPatterns = []string{"allowed.test", "*.corp.test"}
+	seedTargets  = []string{"origin.corp.test"}
+
+	// Names traffic is generated for. Some are covered by a seed pattern and
+	// so must never be proposed; the rest must be.
+	trafficDomains = []string{
+		"allowed.test",
+		"mail.corp.test",
+		"api.blocked.test",
+		"cdn.blocked.test",
+		"svc.internal.test",
+	}
+	trafficTargets = []string{
+		"origin.corp.test",
+		"edge.cdn.test",
+		"relay.mail.test",
+	}
+
+	// Clients the generated requests come from, so the "conn.src" field the
+	// summary attributes rejections with is exercised.
+	clientIPs = []netip.Addr{
+		netip.MustParseAddr("192.168.1.10"),
+		netip.MustParseAddr("192.168.4.89"),
+	}
+
+	// Globally routable addresses, which the answer-IP checks accept.
+	answerIPv4s = []netip.Addr{
+		netip.MustParseAddr("93.184.216.34"),
+		netip.MustParseAddr("151.101.1.140"),
+	}
+	answerIPv6s = []netip.Addr{
+		netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"),
+	}
+	// deniedIP is private, so an answer carrying it is rejected for a reason
+	// no domain or target entry can fix.
+	deniedIP = netip.MustParseAddr("10.1.2.3")
+
+	// Question types Egress Eddie allows. TXT is not among them and is used
+	// to generate rejections that can't be fixed by allowing a name.
+	questionTypes = []uint16{
+		dns.TypeA,
+		dns.TypeAAAA,
+		dns.TypeCNAME,
+		dns.TypeSRV,
+		dns.TypeHTTPS,
+		dns.TypeSVCB,
+		dns.TypeMX,
+	}
+)
+
+func TestProposedConfig(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, testProposedConfig)
+}
+
+func FuzzProposedConfig(f *testing.F) {
+	f.Fuzz(rapid.MakeFuzz(testProposedConfig))
+}
+
+// testProposedConfig runs real DNS traffic through a real Egress Eddie filter
+// in permissive mode, feeds the logs it writes to ee-configgen, and replays the
+// same traffic against the config ee-configgen proposes. Everything the tool
+// could have fixed must then be allowed for real.
+//
+// Nothing here models what Egress Eddie logs or how it decides: the traffic is
+// judged by whether the client got the resolver's answer back. A rejection
+// reason ee-configgen stops recognizing, a log field either side renames, or a
+// name the tool normalizes differently all surface as traffic that is still
+// blocked after the proposal is applied.
+func testProposedConfig(t *rapid.T) {
+	s := GenScenario().Draw(t, "scenario")
+
+	// Run Egress Eddie in permissive mode over the generated traffic, which
+	// is how the tool's usage text tells operators to collect logs.
+	logs, _ := s.serve(t, s.startingConfig(t), true)
+
+	findings, stats, err := parseLogs(strings.NewReader(logs))
+	if err != nil {
+		t.Fatalf("parsing logs: %v", err)
+	}
+	s.assertStats(t, stats, logs)
+	s.assertFindings(t, findings)
+
+	// ee-configgen builds on the config Egress Eddie was running with, or on
+	// nothing at all when an operator is bootstrapping one.
+	existing := s.toolConfig(t)
+	proposed, newFilters, provenance := buildConfig(existing, findings)
+	s.assertCanary(t, proposed)
+
+	confBytes := s.encode(t, proposed, newFilters, provenance)
+
+	// Replay the same traffic against the proposal, enforcing this time.
+	replayLogs, replay := s.serve(t, confBytes, false)
+	for i, e := range s.exchanges {
+		if replay[i].accepted {
+			continue
+		}
+		if e.fixable {
+			t.Fatalf("exchange %d (%s %s on %q) is still blocked by the proposed config:\n%s\nproposed:\n%s",
+				i, rrTypeName(e.qtype), e.name, e.filter, logs, confBytes)
+		}
+
+		// Traffic that is still blocked has to be visible to ee-configgen. If
+		// it can't recognize the rejection it can't propose anything for it,
+		// and the operator is left with traffic that fails silently.
+		_, stats, err := parseLogs(strings.NewReader(replay[i].logs))
+		if err != nil {
+			t.Fatalf("parsing the log of exchange %d: %v", i, err)
+		}
+		if stats.rejected == 0 {
+			t.Fatalf("exchange %d (%s %s on %q) was blocked but ee-configgen found no rejection in its log:\n%s",
+				i, rrTypeName(e.qtype), e.name, e.filter, replay[i].logs)
+		}
+	}
+
+	// With the traffic allowed there is nothing left to learn from it, so a
+	// second pass over the replay must propose no new names.
+	replayFindings, _, err := parseLogs(strings.NewReader(replayLogs))
+	if err != nil {
+		t.Fatalf("parsing replay logs: %v", err)
+	}
+	again, againNew, _ := buildConfig(decodeConfig(t, confBytes), replayFindings)
+	if len(againNew) != 0 {
+		t.Fatalf("second pass created filters %v:\n%s", againNew, replayLogs)
+	}
+	for _, want := range decodeConfig(t, confBytes).Filters {
+		got := filterByName(again, want.Name)
+		if got == nil {
+			t.Fatalf("second pass dropped filter %q", want.Name)
+		}
+		if !slices.Equal(want.AllowedDomains, got.AllowedDomains) {
+			t.Fatalf("second pass changed filter %q allowedDomains: want %v got %v:\n%s", want.Name, want.AllowedDomains, got.AllowedDomains, replayLogs)
+		}
+		if !slices.Equal(want.AllowedTargets, got.AllowedTargets) {
+			t.Fatalf("second pass changed filter %q allowedTargets: want %v got %v:\n%s", want.Name, want.AllowedTargets, got.AllowedTargets, replayLogs)
+		}
+	}
+}
+
+// --- scenarios ---------------------------------------------------------------
+
+// scenario is a generated Egress Eddie deployment: the filters it was running
+// with and the traffic that went through them.
+type scenario struct {
+	filters   []egresseddie.FilterOptions
+	exchanges []exchange
+	// buildOnConfig is true when ee-configgen is given the config Egress
+	// Eddie was running with; otherwise it proposes one from scratch, which
+	// is how an operator bootstraps with no -config flag.
+	buildOnConfig bool
+}
+
+// exchange is one request and the response the upstream resolver answers it
+// with. It is described rather than built so the same traffic can be replayed:
+// the filter rewrites both messages in place.
+type exchange struct {
+	filter  string
+	client  netip.Addr
+	name    string
+	qtype   uint16
+	answers []answerRR
+	// extra adds an additional record to the request, which Egress Eddie
+	// rejects outright.
+	extra bool
+	// malformed sends the request with the response bit set, which Egress
+	// Eddie rejects before it can forward anything.
+	malformed bool
+	// fixable is false when the exchange breaks a rule that no domain or
+	// target entry can fix, so it may still be blocked after the proposal is
+	// applied.
+	fixable bool
+}
+
+// answerRR describes one answer record. Only one of ip and target is used,
+// depending on the RR type.
+type answerRR struct {
+	owner  string
+	rrType uint16
+	ip     netip.Addr
+	target string
+}
+
+func GenScenario() *rapid.Generator[*scenario] {
+	return rapid.Custom(func(t *rapid.T) *scenario {
+		s := &scenario{
+			buildOnConfig: rapid.Bool().Draw(t, "buildOnConfig"),
+		}
+		for i := range rapid.IntRange(1, 2).Draw(t, "numFilters") {
+			s.filters = append(s.filters, GenFilterOptions(i, !s.buildOnConfig).Draw(t, "filter"))
+		}
+
+		// The canary is queried first so every scenario has at least one
+		// rejection that ee-configgen has to turn into an allowed domain.
+		s.exchanges = append(s.exchanges, exchange{
+			filter:  s.filters[0].Name,
+			client:  clientIPs[0],
+			name:    canaryDomain,
+			qtype:   dns.TypeA,
+			answers: []answerRR{{owner: canaryDomain, rrType: dns.TypeA, ip: answerIPv4s[0]}},
+			fixable: true,
+		})
+		for range rapid.IntRange(0, 8).Draw(t, "numExchanges") {
+			s.exchanges = append(s.exchanges, GenExchange(s.filters).Draw(t, "exchange"))
+		}
+
+		return s
+	})
+}
+
+// GenFilterOptions draws a filter for the config Egress Eddie starts out with.
+//
+// A proposal built from scratch can only contain what the logs mention, and
+// the logs only mention traffic that was blocked, so a bootstrapping scenario
+// starts from an allowlist nothing queries: everything it generates then has
+// to be learned. A scenario that builds on the running config instead starts
+// from patterns that cover some of the traffic, which the tool must recognize
+// as already allowed and leave alone.
+func GenFilterOptions(i int, bootstrap bool) *rapid.Generator[egresseddie.FilterOptions] {
+	return rapid.Custom(func(t *rapid.T) egresseddie.FilterOptions {
+		opts := egresseddie.FilterOptions{
+			Name:       fmt.Sprintf("filter-%d", i),
+			ListenPort: uint16(5300 + i),
+			// The action only decides what a blocked client is told, which
+			// the replay reads as "not allowed" either way.
+			DisallowedAction: rapid.SampledFrom([]string{"drop", "refusedRcode", "nxdomainRcode"}).Draw(t, "action"),
+			AllowedDomains:   []string{"unqueried.test"},
+		}
+		if bootstrap {
+			return opts
+		}
+
+		opts.AllowedDomains = []string{rapid.SampledFrom(seedPatterns).Draw(t, "allowedDomain")}
+		if rapid.Bool().Draw(t, "allowTarget") {
+			opts.AllowedTargets = []string{rapid.SampledFrom(seedTargets).Draw(t, "allowedTarget")}
+		}
+
+		return opts
+	})
+}
+
+func GenExchange(filters []egresseddie.FilterOptions) *rapid.Generator[exchange] {
+	return rapid.Custom(func(t *rapid.T) exchange {
+		names := make([]string, len(filters))
+		for i := range filters {
+			names[i] = filters[i].Name
+		}
+
+		e := exchange{
+			filter:  rapid.SampledFrom(names).Draw(t, "filter"),
+			client:  rapid.SampledFrom(clientIPs).Draw(t, "client"),
+			qtype:   rapid.SampledFrom(questionTypes).Draw(t, "qtype"),
+			fixable: true,
+		}
+		base := rapid.SampledFrom(trafficDomains).Draw(t, "domain")
+		e.name = questionName(t, e.qtype, base)
+		e.answers = genAnswers(t, &e)
+
+		// One exchange in four breaks a rule that allowing a name can't fix,
+		// so the proposal has to be judged on what it does fix.
+		if rapid.IntRange(0, 3).Draw(t, "flawed") != 0 {
+			return e
+		}
+		switch rapid.SampledFrom([]string{"questionType", "additionalRecord", "prefixLabels", "deniedAnswerIP", "malformedRequest"}).Draw(t, "flaw") {
+		case "questionType":
+			// TXT is not a question type Egress Eddie allows through. A TXT
+			// answer would be rejected for its RR type as well, so the answer
+			// is replaced to keep the question type the only thing wrong.
+			e.qtype, e.name, e.fixable = dns.TypeTXT, base, false
+			e.answers = nil
+			if rapid.Bool().Draw(t, "txtAnswer") {
+				e.answers = []answerRR{{owner: base, rrType: dns.TypeA, ip: answerIPv4s[0]}}
+			}
+		case "additionalRecord":
+			e.extra, e.fixable = true, false
+		case "prefixLabels":
+			// A name whose prefix labels don't parse for its question type;
+			// the domain under them can be allowed, the name still can't.
+			e.name, e.fixable = "_bogus."+base, false
+			if len(e.answers) > 0 {
+				e.answers[0].owner = e.name
+			}
+		case "malformedRequest":
+			// A response sent as a request. It is rejected before it can be
+			// forwarded, which is the only time Egress Eddie reports the
+			// rejection against the request rather than the response.
+			e.malformed, e.fixable = true, false
+		case "deniedAnswerIP":
+			for i := range e.answers {
+				if e.answers[i].ip.IsValid() {
+					e.answers[i].ip, e.fixable = deniedIP, false
+				}
+			}
+		}
+
+		return e
+	})
+}
+
+// questionName shapes a question name for its type: SRV, SVCB and HTTPS names
+// carry "_service._proto" prefix labels that Egress Eddie strips before
+// matching, and it is picky about how many.
+func questionName(t *rapid.T, qtype uint16, base string) string {
+	switch qtype {
+	case dns.TypeSRV:
+		return "_sip._tcp." + base
+	case dns.TypeSVCB:
+		return "_dns." + base
+	case dns.TypeHTTPS:
+		if rapid.Bool().Draw(t, "prefixedHTTPS") {
+			return "_443._https." + base
+		}
+		return base
+	default:
+		return base
+	}
+}
+
+// genAnswers draws the answer section. The first record answers the question
+// itself; anything after it hangs off the previous record's target, the way
+// the address record at the end of a CNAME chain does.
+func genAnswers(t *rapid.T, e *exchange) []answerRR {
+	if rapid.IntRange(0, 4).Draw(t, "noAnswers") == 0 {
+		return nil
+	}
+
+	first := answerRR{owner: e.name, rrType: e.qtype}
+	switch e.qtype {
+	case dns.TypeA:
+		first.ip = rapid.SampledFrom(answerIPv4s).Draw(t, "answerIPv4")
+	case dns.TypeAAAA:
+		first.ip = rapid.SampledFrom(answerIPv6s).Draw(t, "answerIPv6")
+	default:
+		first.target = rapid.SampledFrom(trafficTargets).Draw(t, "target")
+	}
+	answers := []answerRR{first}
+
+	if first.target != "" && rapid.Bool().Draw(t, "chained") {
+		answers = append(answers, answerRR{
+			owner:  first.target,
+			rrType: dns.TypeA,
+			ip:     rapid.SampledFrom(answerIPv4s).Draw(t, "chainedIPv4"),
+		})
+	}
+
+	// An answer whose owner has nothing to do with the question, which a
+	// resolver has no business returning. Egress Eddie rejects the owner name
+	// on its own, and only allowing that name as a domain fixes it: an owner
+	// is never matched against a filter's allowed targets.
+	if rapid.IntRange(0, 3).Draw(t, "unrelatedOwner") == 0 {
+		answers = append(answers, answerRR{
+			owner:  rapid.SampledFrom(trafficDomains).Draw(t, "unrelatedOwnerName"),
+			rrType: dns.TypeA,
+			ip:     rapid.SampledFrom(answerIPv4s).Draw(t, "unrelatedOwnerIPv4"),
+		})
+	}
+
+	return answers
+}
+
+// request builds the request as it arrives from the client.
+func (e *exchange) request() *dns.Msg {
+	req := dns.NewMsg(e.name, e.qtype)
+	if e.malformed {
+		req.Response = true
+	}
+	if e.extra {
+		req.Extra = []dns.RR{&dns.TXT{
+			Hdr: dns.Header{Name: dnsutil.Fqdn(e.name), Class: dns.ClassINET, TTL: answerTTL},
+			TXT: rdata.TXT{Txt: []string{"v=spf1"}},
+		}}
+	}
+
+	return req
+}
+
+// response builds the response the upstream resolver answers with.
+func (e *exchange) response() *dns.Msg {
+	resp := dns.NewMsg(e.name, e.qtype)
+	resp.Response = true
+	resp.RecursionAvailable = true
+	for _, a := range e.answers {
+		resp.Answer = append(resp.Answer, a.rr())
+	}
+
+	return resp
+}
+
+func (a answerRR) rr() dns.RR {
+	hdr := dns.Header{Name: dnsutil.Fqdn(a.owner), Class: dns.ClassINET, TTL: answerTTL}
+	target := dnsutil.Fqdn(a.target)
+
+	switch a.rrType {
+	case dns.TypeA:
+		return &dns.A{Hdr: hdr, A: rdata.A{Addr: a.ip}}
+	case dns.TypeAAAA:
+		return &dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: a.ip}}
+	case dns.TypeCNAME:
+		return &dns.CNAME{Hdr: hdr, CNAME: rdata.CNAME{Target: target}}
+	case dns.TypeSRV:
+		return &dns.SRV{Hdr: hdr, SRV: rdata.SRV{Priority: 1, Weight: 1, Port: 443, Target: target}}
+	case dns.TypeHTTPS:
+		return &dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: target}}}
+	case dns.TypeSVCB:
+		return &dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: target}}
+	case dns.TypeMX:
+		return &dns.MX{Hdr: hdr, MX: rdata.MX{Preference: 10, Mx: target}}
+	default:
+		panic(fmt.Sprintf("no answer builder for RR type %d", a.rrType))
+	}
+}
+
+// --- running Egress Eddie ----------------------------------------------------
+
+// exchangeResult is what came of one exchange: whether the client got the
+// resolver's own answer back, and everything Egress Eddie logged while
+// handling it.
+type exchangeResult struct {
+	accepted bool
+	logs     string
+}
+
+// serve runs every exchange through a real Egress Eddie filter configured with
+// conf and returns everything it logged, plus the result of each exchange. An
+// exchange counts as allowed when the client gets the resolver's own answer
+// back, which is deliberately independent of the log lines the tool is being
+// checked against.
+func (s *scenario) serve(t *rapid.T, conf []byte, permissive bool) (string, []exchangeResult) {
+	t.Helper()
+
+	config, err := egresseddie.ParseConfigBytes(conf)
+	if err != nil {
+		t.Fatalf("parsing config: %v\n%s", err, conf)
+	}
+
+	sender := new(egresseddie.MockSender)
+	config.SetSender(sender)
+	config.SetEnforcerCreator(func(*egresseddie.FilterOptions) (egresseddie.Enforcer, error) {
+		return egresseddie.NewMockEnforcer(), nil
+	})
+
+	var logs bytes.Buffer
+	servers, err := egresseddie.CreateServers(newLogger(&logs), config, permissive, false)
+	if err != nil {
+		t.Fatalf("creating servers: %v", err)
+	}
+	t.Cleanup(func() { egresseddie.CloseServers(servers) })
+
+	handlers := make(map[string]dns.Handler, len(servers))
+	for _, srv := range servers {
+		handlers[srv.Name()] = srv.Handler()
+	}
+
+	results := make([]exchangeResult, len(s.exchanges))
+	for i, e := range s.exchanges {
+		handler, ok := handlers[e.filter]
+		if !ok {
+			t.Fatalf("no filter named %q in config:\n%s", e.filter, conf)
+		}
+
+		sender.Prepare("tcp", true, true, e.response(), nil)
+		w := egresseddie.NewMockResponseWriter("tcp")
+		w.SetAddrs(e.client, e.client)
+		start := logs.Len()
+		handler.ServeDNS(t.Context(), w, e.request())
+
+		results[i] = exchangeResult{
+			accepted: s.wasAccepted(t, &e, sender, w),
+			logs:     logs.String()[start:],
+		}
+	}
+
+	return logs.String(), results
+}
+
+// wasAccepted reports whether the client received the resolver's answer
+// unchanged, meaning the exchange was allowed all the way through.
+func (s *scenario) wasAccepted(t *rapid.T, e *exchange, sender *egresseddie.MockSender, w *egresseddie.MockResponseWriter) bool {
+	t.Helper()
+
+	if !sender.Called() {
+		return false
+	}
+	resp, err := w.Response()
+	if err != nil {
+		// A dropped request is answered with nothing at all.
+		return false
+	}
+
+	return resp.Rcode == dns.RcodeSuccess && len(resp.Answer) == len(e.answers)
+}
+
+// newLogger builds the logger Egress Eddie writes its JSON logs with. It
+// mirrors cmd/egress-eddie's buildLogger, but writes to w instead of a file.
+func newLogger(w io.Writer) *zap.Logger {
+	cfg := zap.NewProductionConfig()
+	cfg.EncoderConfig.TimeKey = "time"
+	cfg.EncoderConfig.EncodeTime = zapcore.RFC3339NanoTimeEncoder
+
+	return zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(cfg.EncoderConfig), zapcore.AddSync(w), cfg.Level))
+}
+
+// --- configs -----------------------------------------------------------------
+
+// startingConfig is the config Egress Eddie is run with to collect the logs.
+func (s *scenario) startingConfig(t *rapid.T) []byte {
+	t.Helper()
+
+	return encodeConfig(t, &egresseddie.Config{
+		TableName: "egress-eddie",
+		Filters:   s.filters,
+	})
+}
+
+// toolConfig is the config ee-configgen builds its proposal on top of: the one
+// Egress Eddie was running with, decoded exactly as the tool's -config flag
+// decodes it, or an empty one when the tool is asked to start from scratch.
+func (s *scenario) toolConfig(t *rapid.T) *egresseddie.Config {
+	t.Helper()
+
+	if !s.buildOnConfig {
+		return &egresseddie.Config{}
+	}
+	return decodeConfig(t, s.startingConfig(t))
+}
+
+// encode writes the proposal out the way run does, then fills in the two
+// things the tool leaves for the operator: the placeholder listenPort of every
+// filter it created, and the global settings it has no way to know when it
+// isn't given a config to build on.
+func (s *scenario) encode(t *rapid.T, proposed *egresseddie.Config, newFilters []string, provenance map[string]map[string][]string) []byte {
+	t.Helper()
+
+	var body bytes.Buffer
+	enc := toml.NewEncoder(&body)
+	enc.Indent = ""
+	if err := enc.Encode(proposed); err != nil {
+		t.Fatalf("encoding proposed config: %v", err)
+	}
+	text := prettifyArrays(body.String(), provenance)
+
+	// Every target the tool added must say which question it was resolved
+	// under; an empty provenance means it lost track of the questions.
+	for _, targets := range provenance {
+		for target, parents := range targets {
+			comment := fmt.Sprintf("%q, # from %s", target, strings.Join(parents, ", "))
+			if !strings.Contains(text, comment) {
+				t.Fatalf("proposed config is missing %q:\n%s", comment, text)
+			}
+		}
+	}
+
+	config := decodeConfig(t, []byte(text))
+	if config.TableName == "" {
+		config.TableName = "egress-eddie"
+	}
+	for i := range config.Filters {
+		// A filter whose traffic was rejected for reasons no name can fix is
+		// proposed with an empty allowlist, which Egress Eddie won't load;
+		// give it back the placeholder it started from.
+		if len(config.Filters[i].AllowedDomains) == 0 && !config.Filters[i].AllowAllDomains {
+			config.Filters[i].AllowedDomains = []string{"unqueried.test"}
+		}
+	}
+	for _, name := range newFilters {
+		f := filterByName(config, name)
+		if f == nil {
+			t.Fatalf("proposed config has no filter %q:\n%s", name, text)
+		}
+		if f.ListenPort != 0 {
+			t.Fatalf("filter %q was created with listenPort %d, want the placeholder 0", name, f.ListenPort)
+		}
+		f.ListenPort = s.listenPort(t, name)
+	}
+
+	return encodeConfig(t, config)
+}
+
+// listenPort returns the port the named filter was really listening on.
+func (s *scenario) listenPort(t *rapid.T, name string) uint16 {
+	t.Helper()
+
+	for _, f := range s.filters {
+		if f.Name == name {
+			return f.ListenPort
+		}
+	}
+	t.Fatalf("no filter named %q", name)
+
+	return 0
+}
+
+func encodeConfig(t *rapid.T, config *egresseddie.Config) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(config); err != nil {
+		t.Fatalf("encoding config: %v", err)
+	}
+
+	return buf.Bytes()
+}
+
+// decodeConfig decodes a config without validating it, the way ee-configgen
+// reads the config it was pointed at.
+func decodeConfig(t *rapid.T, conf []byte) *egresseddie.Config {
+	t.Helper()
+
+	config := new(egresseddie.Config)
+	if _, err := toml.Decode(string(conf), config); err != nil {
+		t.Fatalf("decoding config: %v\n%s", err, conf)
+	}
+
+	return config
+}
+
+func filterByName(config *egresseddie.Config, name string) *egresseddie.FilterOptions {
+	for i := range config.Filters {
+		if config.Filters[i].Name == name {
+			return &config.Filters[i]
+		}
+	}
+
+	return nil
+}
+
+// --- assertions --------------------------------------------------------------
+
+// assertStats checks that ee-configgen could account for every line Egress
+// Eddie wrote. A line it can't parse, or a run with no rejections at all,
+// means the two have stopped agreeing on what a log looks like.
+func (s *scenario) assertStats(t *rapid.T, stats logStats, logs string) {
+	t.Helper()
+
+	if stats.skippedLines != 0 {
+		t.Fatalf("%d log lines could not be parsed:\n%s", stats.skippedLines, logs)
+	}
+	if stats.parsed != stats.lines {
+		t.Fatalf("parsed %d of %d log lines:\n%s", stats.parsed, stats.lines, logs)
+	}
+	if stats.rejected == 0 {
+		// The canary is always queried and can never be allowed.
+		t.Fatalf("no rejections found in %d log lines:\n%s", stats.lines, logs)
+	}
+}
+
+// assertFindings checks the fields ee-configgen groups and explains rejections
+// by. They don't change the proposal, so nothing else in this test would
+// notice if Egress Eddie stopped logging them.
+func (s *scenario) assertFindings(t *rapid.T, findings map[string]*filterFindings) {
+	t.Helper()
+
+	for name, ff := range findings {
+		// Rejections are grouped by the filter that made them.
+		if !slices.ContainsFunc(s.filters, func(f egresseddie.FilterOptions) bool { return f.Name == name }) {
+			t.Fatalf("rejections attributed to unknown filter %q", name)
+		}
+
+		// Every rejection Egress Eddie logs says why. A note claiming
+		// otherwise means ee-configgen couldn't read the field the reasons
+		// were in; the text mirrors ingest's fallback for an entry with none.
+		for _, n := range ff.notes {
+			if strings.HasPrefix(n.text, "rejected with no reason logged") {
+				t.Fatalf("filter %q: ee-configgen could not read the reason of %d rejections", name, n.count)
+			}
+		}
+
+		for _, c := range ff.candidates {
+			if len(c.sources) == 0 {
+				t.Fatalf("filter %q: candidate %q has no client attributed to it", name, c.name)
+			}
+			for src := range c.sources {
+				if !slices.ContainsFunc(clientIPs, func(ip netip.Addr) bool { return ip.String() == src }) {
+					t.Fatalf("filter %q: candidate %q attributed to unknown client %q", name, c.name, src)
+				}
+			}
+			// Every target was resolved under some question.
+			if c.target && len(c.parents) == 0 {
+				t.Fatalf("filter %q: target %q has no parent domain", name, c.name)
+			}
+		}
+	}
+}
+
+// assertCanary checks that the domain every scenario queries and no starting
+// config allows was proposed.
+func (s *scenario) assertCanary(t *rapid.T, proposed *egresseddie.Config) {
+	t.Helper()
+
+	name := s.exchanges[0].filter
+	f := filterByName(proposed, name)
+	if f == nil {
+		t.Fatalf("proposed config has no filter %q", name)
+	}
+	if !slices.Contains(f.AllowedDomains, canaryDomain) {
+		t.Fatalf("filter %q: %q was blocked but not proposed, allowedDomains: %v", name, canaryDomain, f.AllowedDomains)
+	}
+}
+
+// rrTypeName names an RR type for failure messages.
+func rrTypeName(rrType uint16) string {
+	if name, ok := dns.TypeToString[rrType]; ok {
+		return name
+	}
+
+	return fmt.Sprintf("TYPE%d", rrType)
+}

@@ -47,7 +47,7 @@ var (
 	globalRequestID atomic.Uint64
 )
 
-type dnsServer struct {
+type DNSServer struct {
 	filter filter
 
 	udpSrv *dns.Server
@@ -63,7 +63,7 @@ type filter struct {
 
 	sem *semaphore.Weighted
 
-	enforcer enforcer
+	enforcer Enforcer
 
 	udpSender      resolve.DNSSender
 	tcpSender      resolve.DNSSender
@@ -71,9 +71,9 @@ type filter struct {
 	allowedTargets *timedcache.TimedCache[string, struct{}]
 }
 
-type enforcer interface {
-	// addIPs allows the given IPv4 and IPv6 addresses with a timeout.
-	addIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error
+type Enforcer interface {
+	// AddIPs allows the given IPv4 and IPv6 addresses with a timeout.
+	AddIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error
 }
 
 type nftEnforcer struct {
@@ -97,7 +97,7 @@ func newNFTEnforcer(table *nftables.Table, filterName string) (*nftEnforcer, err
 	}, nil
 }
 
-func (e *nftEnforcer) addIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error {
+func (e *nftEnforcer) AddIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error {
 	ipv4Elems := make([]nftables.SetElement, 0, len(ipv4ToAllow))
 	for ip, ttl := range ipv4ToAllow {
 		if ttl == 0 {
@@ -141,16 +141,18 @@ func (e *nftEnforcer) addIPs(logger *zap.Logger, ipv4ToAllow, ipv6ToAllow map[ne
 }
 
 func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
-	servers, err := createServers(logger, config, permissiveMode, fullDNSLogging)
+	servers, err := CreateServers(logger, config, permissiveMode, fullDNSLogging)
 	if err != nil {
 		return err
 	}
-	defer closeServers(servers)
+	defer CloseServers(servers)
 
 	return serveAll(ctx, logger, servers)
 }
 
-func createServers(logger *zap.Logger, config *Config, permissiveMode, fullDNSLogging bool) ([]*dnsServer, error) {
+// CreateServers initializes a UDP and TCP filter DNS server for every
+// filter in config; none are started.
+func CreateServers(logger *zap.Logger, config *Config, permissiveMode, fullDNSLogging bool) ([]*DNSServer, error) {
 	udpSender := config.sender
 	tcpSender := config.sender
 	if config.sender == nil {
@@ -204,21 +206,21 @@ func createServers(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 		if err := createPortSet(config, nft, table); err != nil {
 			return nil, err
 		}
-		newEnforcer = func(opts *FilterOptions) (enforcer, error) {
+		newEnforcer = func(opts *FilterOptions) (Enforcer, error) {
 			return newNFTEnforcer(table, opts.Name)
 		}
 	}
 
-	servers := make([]*dnsServer, 0, len(config.Filters))
+	servers := make([]*DNSServer, 0, len(config.Filters))
 	for _, opts := range config.Filters {
 		enf, err := newEnforcer(&opts)
 		if err != nil {
-			closeServers(servers)
+			CloseServers(servers)
 			return nil, err
 		}
 		srv, err := createServer(logger, &opts, enf, permissiveMode, fullDNSLogging, udpSender, tcpSender)
 		if err != nil {
-			closeServers(servers)
+			CloseServers(servers)
 			return nil, err
 		}
 		servers = append(servers, srv)
@@ -227,7 +229,7 @@ func createServers(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 	return servers, nil
 }
 
-func serveAll(ctx context.Context, logger *zap.Logger, servers []*dnsServer) error {
+func serveAll(ctx context.Context, logger *zap.Logger, servers []*DNSServer) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for _, srv := range servers {
 		udpLogger := srv.filter.logger.With(zap.String("proto", "udp"))
@@ -245,13 +247,22 @@ func serveAll(ctx context.Context, logger *zap.Logger, servers []*dnsServer) err
 	return group.Wait()
 }
 
-func closeServers(servers []*dnsServer) {
+// Name returns the name of the filter this server serves.
+func (d *DNSServer) Name() string {
+	return d.filter.opts.Name
+}
+
+func (d *DNSServer) Handler() dns.Handler {
+	return &d.filter
+}
+
+func CloseServers(servers []*DNSServer) {
 	for _, srv := range servers {
 		srv.close()
 	}
 }
 
-func createServer(logger *zap.Logger, opts *FilterOptions, enf enforcer, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*dnsServer, error) {
+func createServer(logger *zap.Logger, opts *FilterOptions, enf Enforcer, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*DNSServer, error) {
 	filterLogger := logger.With(zap.String("filter.name", opts.Name))
 	f := filter{
 		opts:           opts,
@@ -294,7 +305,7 @@ func createServer(logger *zap.Logger, opts *FilterOptions, enf enforcer, permiss
 		ssrf.WithDeniedV6Prefixes(disallowedIPv6Prefixes...),
 	)
 
-	srv := dnsServer{
+	srv := DNSServer{
 		filter: f,
 	}
 
@@ -311,7 +322,7 @@ func createServer(logger *zap.Logger, opts *FilterOptions, enf enforcer, permiss
 	return &srv, nil
 }
 
-func (d *dnsServer) close() {
+func (d *DNSServer) close() {
 	d.filter.allowedTargets.Stop()
 }
 
@@ -1046,7 +1057,7 @@ func (f *filter) handleAnswers(ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32, a
 		return nil
 	}
 
-	if err := f.enforcer.addIPs(f.logger, ipv4ToAllow, ipv6ToAllow); err != nil {
+	if err := f.enforcer.AddIPs(f.logger, ipv4ToAllow, ipv6ToAllow); err != nil {
 		return err
 	}
 

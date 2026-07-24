@@ -354,7 +354,7 @@ func initBinaryFilters(t *testing.T, configStr, ruleset string) {
 func initStandardFilters(t *testing.T, configStr, ruleset string) {
 	t.Helper()
 
-	config, err := parseConfigBytes([]byte(configStr))
+	config, err := ParseConfigBytes([]byte(configStr))
 	if err != nil {
 		t.Fatalf("parsing config: %v", err)
 	}

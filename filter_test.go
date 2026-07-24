@@ -264,18 +264,17 @@ func TestPermissiveMode(t *testing.T) {
 					// The upstream transport is neither UDP nor TCP so the
 					// question name is never 0x20 randomized, keeping the
 					// generated response comparable to the request.
-					sender.prepare("mock", true, true, tt.resp(), nil)
+					sender.Prepare("mock", true, true, tt.resp(), nil)
 
-					var w mockResponseWriter
-					w.reset("tcp")
-					f.handleRequest(t.Context(), f.logger, &w, tt.req())
+					w := NewMockResponseWriter("tcp")
+					f.handleRequest(t.Context(), f.logger, w, tt.req())
 
-					resp, err := w.response()
+					resp, err := w.Response()
 					is.NoErr(err)
 					is.Equal(want.rcode, resp.Rcode)         // response rcode
 					is.Equal(want.answers, len(resp.Answer)) // answers returned to the client
 					is.Equal(want.forwarded, sender.called)  // request forwarded upstream
-					is.Equal(want.allowedIPs, me.len())      // IPs programmed by the enforcer
+					is.Equal(want.allowedIPs, me.Len())      // IPs programmed by the enforcer
 
 					entries := logs.FilterMessage("request rejected").All()
 					entries = append(entries, logs.FilterMessage("response rejected").All()...)
@@ -303,13 +302,13 @@ func TestPermissiveMode(t *testing.T) {
 // newFilter builds a filter in permissive or enforcing mode that rejects with
 // REFUSED, along with the enforcer and upstream sender it was wired to and an
 // observer holding everything it logs.
-func newFilter(t *testing.T, permissive bool) (*filter, *mockEnforcer, *mockSender, *observer.ObservedLogs) {
+func newFilter(t *testing.T, permissive bool) (*filter, *MockEnforcer, *MockSender, *observer.ObservedLogs) {
 	t.Helper()
 
 	is := is.New(t)
 
-	me := newMockEnforcer()
-	sender := &mockSender{}
+	me := NewMockEnforcer()
+	sender := &MockSender{}
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
@@ -322,14 +321,14 @@ func newFilter(t *testing.T, permissive bool) (*filter, *mockEnforcer, *mockSend
 			AllowedTargets:   []string{allowedTarget},
 		}},
 		sender:          sender,
-		enforcerCreator: func(*FilterOptions) (enforcer, error) { return me, nil },
+		enforcerCreator: func(*FilterOptions) (Enforcer, error) { return me, nil },
 	}
 	is.NoErr(checkConfig(config))
 
 	core, logs := observer.New(zap.InfoLevel)
-	servers, err := createServers(zap.New(core), config, permissive, false)
+	servers, err := CreateServers(zap.New(core), config, permissive, false)
 	is.NoErr(err)
-	t.Cleanup(func() { closeServers(servers) })
+	t.Cleanup(func() { CloseServers(servers) })
 
 	return &servers[0].filter, me, sender, logs
 }
