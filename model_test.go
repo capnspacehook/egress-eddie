@@ -10,6 +10,7 @@ import (
 
 	"code.dny.dev/ssrf"
 	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
 	"pgregory.net/rapid"
 )
 
@@ -26,6 +27,10 @@ const (
 	// outActionRcode: the request or response was disallowed; the client gets
 	// the rcode dictated by the filter's disallowed action.
 	outActionRcode
+	// outServeFail: the filter itself failed to handle the exchange — the
+	// upstream send errored, or the enforcer refused to allow the answer's
+	// IPs — so the client gets a SERVFAIL rcode.
+	outServeFail
 )
 
 // expectedRcode maps an outcome to the rcode the client should receive given
@@ -37,6 +42,8 @@ func expectedRcode(oc outcome, action disallowedAction) uint16 {
 		return dns.RcodeSuccess
 	case outFormErr:
 		return dns.RcodeFormatError
+	case outServeFail:
+		return dns.RcodeServerFailure
 	default:
 		switch action {
 		case refuseRcode:
@@ -183,10 +190,16 @@ func (m *model) responseOutcome(t *rapid.T, req, resp *dns.Msg, mismatchID, mism
 	reqQHdr := req.Question[0].Header()
 	respQHdr := resp.Question[0].Header()
 
-	if udpUpstream && reqQHdr.Name != respQHdr.Name && mismatchQName {
-		t.Logf("request and response question names do not match: %s != %s", reqQHdr.Name, respQHdr.Name)
+	// On a UDP upstream the filter randomizes the question name's case and
+	// requires the resolver to echo it back byte for byte. The randomization
+	// happens inside the filter, after this oracle runs, so the generated
+	// names can't be compared directly: a resolver that doesn't echo is
+	// always rejected, whatever name was generated.
+	if udpUpstream && mismatchQName {
+		t.Log("response question name does not echo the randomized request name")
 		return outActionRcode
-	} else if !strings.EqualFold(reqQHdr.Name, respQHdr.Name) {
+	}
+	if !strings.EqualFold(reqQHdr.Name, respQHdr.Name) {
 		t.Logf("request and response question names do not match: %s != %s", reqQHdr.Name, respQHdr.Name)
 		return outActionRcode
 	}
@@ -351,6 +364,59 @@ func (m *model) applyAnswers(answers []dns.RR) {
 			}
 		}
 	}
+}
+
+// soaWant is the expected shape of an SOA record that survives stripResponse:
+// its owner and clamped TTLs, with every other field zeroed out.
+type soaWant struct {
+	name   string
+	ttl    uint32
+	minTTL uint32
+}
+
+// expectedAuthority mirrors (*filter).stripResponse's handling of the authority
+// section: a success response has it emptied entirely, otherwise only SOA
+// records whose class matches the request and whose owner is an ancestor of the
+// question name survive, with their TTLs clamped. It must be called before the
+// filter runs, as stripResponse zeroes the SOA fields in place. dnsutil.IsBelow
+// is the DNS library's ancestor check rather than code under test, so it's safe
+// to share here, like StripPrefixLabels above.
+func (m *model) expectedAuthority(req, resp *dns.Msg) []soaWant {
+	if resp.Rcode == dns.RcodeSuccess {
+		return nil
+	}
+
+	reqQHdr := req.Question[0].Header()
+
+	var want []soaWant
+	for _, rr := range resp.Ns {
+		soa, ok := rr.(*dns.SOA)
+		if !ok || soa.Hdr.Class != reqQHdr.Class || !dnsutil.IsBelow(soa.Hdr.Name, reqQHdr.Name) {
+			continue
+		}
+
+		want = append(want, soaWant{
+			name:   soa.Hdr.Name,
+			ttl:    m.clamp(soa.Hdr.TTL),
+			minTTL: m.clamp(soa.Minttl),
+		})
+	}
+
+	return want
+}
+
+// answersHaveIPs reports whether an accepted response would make the filter
+// call the enforcer, which only happens when there are A or AAAA answers to
+// allow. An enforcer failure is only observable when it is actually called.
+func answersHaveIPs(answers []dns.RR) bool {
+	for _, a := range answers {
+		switch a.(type) {
+		case *dns.A, *dns.AAAA:
+			return true
+		}
+	}
+
+	return false
 }
 
 // rrTarget mirrors the type switch in validateAnswers. targetBearing

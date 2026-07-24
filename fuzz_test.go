@@ -124,7 +124,7 @@ func FuzzHandler(f *testing.F) {
 			upstream = "udp"
 		}
 		w.reset(upstream)
-		sender.prepare(upstream, true, true, resp)
+		sender.prepare(upstream, true, true, resp, nil)
 		me.clear()
 
 		filter.handleRequest(t.Context(), logger, &w, req)

@@ -160,6 +160,7 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 
 	var genRcode uint16
 	var expected outcome
+	var wantNs []soaWant
 	if reaches {
 		respMsg := genResponseMsg(t, reqMsg)
 		genRcode = respMsg.Rcode
@@ -173,18 +174,49 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 			mismatchQName = true
 		}
 
-		// Compute and apply the model against the answer records before the
-		// filter mutates their TTLs in place.
-		respOc := m.responseOutcome(t, reqMsg, respMsg, mismatchID, mismatchQName, udpUpstream)
-		if respOc == outAccept && respMsg.Rcode == dns.RcodeSuccess {
-			m.applyAnswers(respMsg.Answer)
+		// Inject failures on both sides of the exchange: the upstream send and
+		// the enforcer. Either one surfaces to the client as SERVFAIL.
+		var sendErr error
+		if rapid.IntRange(0, 9).Draw(t, "senderError") == 0 {
+			sendErr = errUpstream
 		}
-		expected = respOc
 
-		sender.prepare(upstream, !mismatchID, !mismatchQName, respMsg)
+		// Compute and apply the model against the answer and authority records
+		// before the filter mutates them in place.
+		respOc := m.responseOutcome(t, reqMsg, respMsg, mismatchID, mismatchQName, udpUpstream)
+		accepted := respOc == outAccept && respMsg.Rcode == dns.RcodeSuccess
+
+		// The enforcer is only called for an accepted response that carries
+		// IPs, so only inject a failure there; injecting it anywhere else is
+		// silently inert and would leave the failure path unexercised.
+		enforcerFails := accepted && answersHaveIPs(respMsg.Answer) &&
+			rapid.IntRange(0, 6).Draw(t, "enforcerError") == 0
+		me.setErr(nil)
+		if enforcerFails {
+			me.setErr(errEnforcer)
+		}
+
+		switch {
+		case sendErr != nil:
+			expected = outServeFail
+		case enforcerFails:
+			// a failing enforcer records neither IPs nor targets
+			expected = outServeFail
+		default:
+			if accepted {
+				m.applyAnswers(respMsg.Answer)
+			}
+			if respOc == outAccept {
+				wantNs = m.expectedAuthority(reqMsg, respMsg)
+			}
+			expected = respOc
+		}
+
+		sender.prepare(upstream, !mismatchID, !mismatchQName, respMsg, sendErr)
 	} else {
 		// the resolver shouldn't be hit; give it a benign recipe just in case.
-		sender.prepare(upstream, true, true, bogusResp)
+		me.setErr(nil)
+		sender.prepare(upstream, true, true, bogusResp, nil)
 		expected = reqOc
 	}
 
@@ -206,10 +238,14 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *mockEnforcer, sender
 	if sender.called != reaches {
 		t.Fatalf("resolver hit: want %t got %t", reaches, sender.called)
 	}
-	// an accepted response must have its authority and additional sections
-	// stripped before being returned to the client.
-	if expected == outAccept && (len(resp.Ns) != 0 || len(resp.Extra) != 0) {
-		t.Fatalf("accepted response not stripped: ns=%d extra=%d", len(resp.Ns), len(resp.Extra))
+	// an accepted response must always have its additional section stripped;
+	// its authority section is emptied on success and reduced to sanitized SOA
+	// records otherwise.
+	if expected == outAccept {
+		if len(resp.Extra) != 0 {
+			t.Fatalf("accepted response not stripped: extra=%d", len(resp.Extra))
+		}
+		assertAuthority(t, wantNs, resp.Ns)
 	}
 
 	assertEnforcer(t, m, me)
@@ -228,6 +264,39 @@ func assertEnforcer(t *rapid.T, m *model, me *mockEnforcer) {
 		}
 		if gotTTL != ttl {
 			t.Fatalf("enforcer TTL for %s: want %d got %d", ip, ttl, gotTTL)
+		}
+	}
+}
+
+// assertAuthority checks that the authority section returned to the client
+// holds exactly the SOA records the model predicted, in order, with clamped
+// TTLs and every covert-channel-capable field zeroed out.
+func assertAuthority(t *rapid.T, want []soaWant, got []dns.RR) {
+	t.Helper()
+
+	if len(got) != len(want) {
+		t.Fatalf("authority record count: want %d got %d", len(want), len(got))
+	}
+	for i, w := range want {
+		soa, ok := got[i].(*dns.SOA)
+		if !ok {
+			t.Fatalf("authority record %d is not an SOA: %T", i, got[i])
+		}
+		if !strings.EqualFold(soa.Hdr.Name, w.name) {
+			t.Fatalf("authority record %d owner: want %q got %q", i, w.name, soa.Hdr.Name)
+		}
+		if soa.Hdr.TTL != w.ttl {
+			t.Fatalf("authority record %d TTL: want %d got %d", i, w.ttl, soa.Hdr.TTL)
+		}
+		if soa.Minttl != w.minTTL {
+			t.Fatalf("authority record %d minimum TTL: want %d got %d", i, w.minTTL, soa.Minttl)
+		}
+		if soa.Ns != "." || soa.Mbox != "." {
+			t.Fatalf("authority record %d names not zeroed: ns=%q mbox=%q", i, soa.Ns, soa.Mbox)
+		}
+		if soa.Serial != 0 || soa.Refresh != 0 || soa.Retry != 0 || soa.Expire != 0 {
+			t.Fatalf("authority record %d fields not zeroed: serial=%d refresh=%d retry=%d expire=%d",
+				i, soa.Serial, soa.Refresh, soa.Retry, soa.Expire)
 		}
 	}
 }
@@ -387,7 +456,10 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 		if rapid.IntRange(0, 4).Draw(t, "mismatchClass") == 0 {
 			qHdr.Class = genClass(t)
 		}
+		resp.Question = []dns.RR{q}
 
+		// a second question makes the response violate RFC 9619 and must be
+		// rejected, so only ever add one on top of the matching question.
 		if rapid.IntRange(0, 4).Draw(t, "extraQuestion") == 0 {
 			resp.Question = append(resp.Question, genQuestion(t))
 		}
@@ -406,7 +478,7 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 	}
 
 	if rapid.IntRange(0, 2).Draw(t, "addAuthority") == 0 {
-		resp.Ns = genNoiseRRs(t, "ns")
+		resp.Ns = genAuthorityRRs(t, req)
 	}
 	if rapid.IntRange(0, 2).Draw(t, "addAdditional") == 0 {
 		resp.Extra = genNoiseRRs(t, "extra")
@@ -415,7 +487,55 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 	return resp
 }
 
-// TODO: add SOA and TXT records as well
+// genAuthorityRRs draws records for the Authority (Ns) section: inert noise
+// records plus SOA records, the only type stripResponse ever retains. Both are
+// always drawn so that a response mixes records that must be dropped with ones
+// that may survive.
+func genAuthorityRRs(t *rapid.T, req *dns.Msg) []dns.RR {
+	rrs := genNoiseRRs(t, "ns")
+	for range rapid.IntRange(0, 2).Draw(t, "nSOA") {
+		rrs = append(rrs, genSOA(t, req.Question[0].Header().Name))
+	}
+	return rrs
+}
+
+// genSOA draws an SOA record for the Authority section, covering every branch
+// of stripResponse's filter: an owner that is the question name itself, an
+// ancestor of it, or the root (all retained), and an unrelated owner (dropped).
+// The class is drawn so the class-mismatch drop path is exercised too. Every
+// field stripResponse is expected to zero out is given a non-zero value.
+func genSOA(t *rapid.T, qname string) dns.RR {
+	owner := qname
+	switch rapid.IntRange(0, 3).Draw(t, "soaOwner") {
+	case 0:
+		owner = dnsutil.Fqdn(disallowedDomain)
+	case 1:
+		owner = "."
+	case 2:
+		if idx, end := dnsutil.Next(qname, 0); !end {
+			owner = qname[idx:]
+		}
+	}
+
+	return &dns.SOA{
+		Hdr: dns.Header{
+			Name:  owner,
+			Class: genClass(t),
+			TTL:   uint32(rapid.IntRange(0, 200000).Draw(t, "soaTTL")),
+		},
+		SOA: rdata.SOA{
+			Ns:      dnsutil.Fqdn(disallowedDomain),
+			Mbox:    dnsutil.Fqdn(disallowedDomain),
+			Serial:  rapid.Uint32Range(1, 1<<20).Draw(t, "soaSerial"),
+			Refresh: rapid.Uint32Range(1, 1<<20).Draw(t, "soaRefresh"),
+			Retry:   rapid.Uint32Range(1, 1<<20).Draw(t, "soaRetry"),
+			Expire:  rapid.Uint32Range(1, 1<<20).Draw(t, "soaExpire"),
+			Minttl:  uint32(rapid.IntRange(0, 200000).Draw(t, "soaMinTTL")),
+		},
+	}
+}
+
+// TODO: add TXT records as well
 // genNoiseRRs draws records for the Authority (Ns) and Additional (Extra)
 // sections. The filter validates and acts on the Answer section only and
 // strips Ns/Extra from successful responses, so these must be completely inert.
