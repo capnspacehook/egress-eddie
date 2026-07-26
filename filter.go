@@ -234,7 +234,7 @@ func createFilter(logger *zap.Logger, opts FilterOptions, enforcer Enforcer, tab
 	}
 
 	if enforcer == nil {
-		enforcer = newNFTEnforcer(f.name, table, logger)
+		enforcer = newNFTEnforcer(f.name, table, filterLogger)
 	}
 	f.enforcer = enforcer
 

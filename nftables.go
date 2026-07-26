@@ -115,7 +115,7 @@ func (s *nftSubEnforcer) Name() string {
 }
 
 func (e *nftEnforcer) AddSubEnforcer(name string) (SubEnforcer, error) {
-	combinedName := e.name + "_" + name
+	combinedName := createSetName(e.name, name)
 	setV4, setV6, err := newNFTSets(e.table, combinedName)
 	if err != nil {
 		return nil, err

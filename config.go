@@ -259,6 +259,7 @@ func checkConfig(config *Config) error {
 	var (
 		filterNames = make(map[string]int, len(config.Filters))
 		filterPorts = make(map[uint16]string)
+		setNames    = make(map[string]string, len(config.Filters))
 	)
 
 	// check individual filter options
@@ -346,8 +347,6 @@ func checkConfig(config *Config) error {
 
 		// treat an embedded sub filter as a single sub filter
 		if len(filterOpt.SubFilters) == 0 {
-			// TODO: make nftables sets handle empty name
-			filterOpt.SubFilterOptions.Name = "default"
 			filterOpt.SubFilters = []SubFilterOptions{filterOpt.SubFilterOptions}
 			filterOpt.SubFilterOptions = SubFilterOptions{}
 		} else if len(filterOpt.SubFilters) > 64 {
@@ -361,19 +360,26 @@ func checkConfig(config *Config) error {
 
 		subFilterNames := make(map[string]int, len(filterOpt.SubFilters))
 		for j, subFilterOpt := range filterOpt.SubFilters {
-			if subFilterOpt.Name == "" {
-				return fmt.Errorf(`filter "%s.#%d": "name" must be set`, filterOpt.Name, j)
+			// allow the implicit subfilter to have no name, it will
+			// inherit the name of the parent filter
+			if len(filterOpt.SubFilters) > 1 {
+				if subFilterOpt.Name == "" {
+					return fmt.Errorf(`filter "%s.#%d": "name" must be set`, filterOpt.Name, j)
+				}
+				if idx, ok := subFilterNames[subFilterOpt.Name]; ok {
+					return fmt.Errorf(`filter %q: subfilter name %q is already used by subfilter "%s.#%d"`, filterOpt.Name, subFilterOpt.Name, filterOpt.Name, idx)
+				}
 			}
-			if idx, ok := subFilterNames[subFilterOpt.Name]; ok {
-				return fmt.Errorf(`filter %q: subfilter name %q is already used by subfilter "%s.#%d"`, filterOpt.Name, subFilterOpt.Name, filterOpt.Name, idx)
+			setName := createSetName(filterOpt.Name, subFilterOpt.Name)
+			if fName, ok := setNames[setName]; ok {
+				return fmt.Errorf(`filter %q: set name %q is already in use by filter %q`, filterOpt.Name, setName, fName)
 			}
-			combinedName := filterOpt.Name + "." + subFilterOpt.Name
 
 			if len(subFilterOpt.AllowedDomains) == 0 && !subFilterOpt.AllowAllDomains {
-				return fmt.Errorf(`filter %q: "allowedDomains" must not be empty`, combinedName)
+				return fmt.Errorf(`filter %q: "allowedDomains" must not be empty`, setName)
 			}
 			if len(subFilterOpt.AllowedDomains) > 0 && subFilterOpt.AllowAllDomains {
-				return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, combinedName)
+				return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, setName)
 			}
 
 			subFilterOpt.allowedDomainMatchers = make([]glob.Glob, len(subFilterOpt.AllowedDomains))
@@ -381,18 +387,18 @@ func checkConfig(config *Config) error {
 				isPattern := strings.ContainsAny(name, globTokens)
 				if !isPattern {
 					if err := validLowerDomainName(name); err != nil {
-						return fmt.Errorf("filter %q: allowed domain name %q is invalid: domain name %w", combinedName, name, err)
+						return fmt.Errorf("filter %q: allowed domain name %q is invalid: domain name %w", setName, name, err)
 					}
 				}
 
 				g, err := createDomainMatcher(name)
 				if err != nil {
-					return fmt.Errorf("filter %q: compiling allowed domain name pattern %q: %w", combinedName, name, err)
+					return fmt.Errorf("filter %q: compiling allowed domain name pattern %q: %w", setName, name, err)
 				}
 				subFilterOpt.allowedDomainMatchers[k] = g
 
 				if containsAfter(subFilterOpt.AllowedDomains, name, k) {
-					return fmt.Errorf("filter %q: allowed domain name %q is specified more than once", combinedName, name)
+					return fmt.Errorf("filter %q: allowed domain name %q is specified more than once", setName, name)
 				}
 			}
 
@@ -401,25 +407,26 @@ func checkConfig(config *Config) error {
 				isPattern := strings.ContainsAny(name, globTokens)
 				if !isPattern {
 					if err := validLowerDomainName(name); err != nil {
-						return fmt.Errorf("filter %q: allowed target name %q is invalid: domain name %w", combinedName, name, err)
+						return fmt.Errorf("filter %q: allowed target name %q is invalid: domain name %w", setName, name, err)
 					}
 				}
 
 				g, err := createDomainMatcher(name)
 				if err != nil {
-					return fmt.Errorf("filter %q: compiling allowed target name pattern %q: %w", combinedName, name, err)
+					return fmt.Errorf("filter %q: compiling allowed target name pattern %q: %w", setName, name, err)
 				}
 				subFilterOpt.allowedTargetMatchers[k] = g
 
 				if slices.Contains(subFilterOpt.AllowedDomains, name) {
-					return fmt.Errorf("filter %q: allowed target name %q is specified as an allowed domain name as well", combinedName, name)
+					return fmt.Errorf("filter %q: allowed target name %q is specified as an allowed domain name as well", setName, name)
 				}
 				if containsAfter(subFilterOpt.AllowedTargets, name, k) {
-					return fmt.Errorf("filter %q: allowed target name %q is specified more than once", combinedName, name)
+					return fmt.Errorf("filter %q: allowed target name %q is specified more than once", setName, name)
 				}
 			}
 
 			subFilterNames[subFilterOpt.Name] = j
+			setNames[setName] = filterOpt.Name
 			filterOpt.SubFilters[j] = subFilterOpt
 		}
 
@@ -429,6 +436,13 @@ func checkConfig(config *Config) error {
 	}
 
 	return nil
+}
+
+func createSetName(filterName, subFilterName string) string {
+	if subFilterName == "" {
+		return filterName
+	}
+	return filterName + "." + subFilterName
 }
 
 func createDomainMatcher(name string) (glob.Glob, error) {

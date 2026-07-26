@@ -155,7 +155,7 @@ func checkConfigProperties(t *rapid.T, config *Config) {
 		}
 
 		for j, sf := range f.SubFilters {
-			if sf.Name == "" {
+			if sf.Name == "" && len(f.SubFilters) > 1 {
 				t.Errorf("filter %q: subfilter #%d: name is empty", f.Name, j)
 			}
 
