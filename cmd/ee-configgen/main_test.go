@@ -491,11 +491,11 @@ func (s *scenario) serve(t *rapid.T, conf []byte, permissive bool) (string, []ex
 	})
 
 	var logs bytes.Buffer
-	servers, err := egresseddie.CreateServers(newLogger(&logs), config, permissive, false)
+	servers, err := egresseddie.CreateFilters(newLogger(&logs), config, permissive, false)
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
-	t.Cleanup(func() { egresseddie.CloseServers(servers) })
+	t.Cleanup(func() { egresseddie.StopFilters(servers) })
 
 	handlers := make(map[string]dns.Handler, len(servers))
 	for _, srv := range servers {

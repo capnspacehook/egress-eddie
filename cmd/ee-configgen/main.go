@@ -315,19 +315,73 @@ func (ff *filterFindings) ingest(e *logEntry) {
 		ff.addNote(fmt.Sprintf("rejected with no reason logged (for %s)", cmp.Or(qname, "<no question>")), "", src, seen)
 		return
 	}
+	// If a sibling reason refused the question on a property of the message
+	// rather than on its name, proposing that name is pointless.
+	blocked := slices.ContainsFunc(reasons, blocksQuestionDomain)
+
 	for _, reason := range reasons {
-		ff.ingestReason(reason, qname, qtype, src, seen)
+		ff.ingestReason(reason, qname, qtype, src, seen, blocked)
 	}
+}
+
+// questionBlockers are the parts of Egress Eddie's rejection reasons that
+// refuse a question on a property of the DNS message -- its RR type, class,
+// opcode, or question count -- rather than on the name it carried. Egress
+// Eddie refuses these in validateRequest before any name is consulted, and its
+// allowedRRTypes list is not configurable, so adding the question's domain to
+// allowedDomains cannot make that traffic succeed. A PTR lookup of an
+// ip6.arpa name is the common case.
+var questionBlockers = []string{
+	"question type ",
+	"question class ",
+	"question opcode ",
+	"questions present in request, expected 1",
+}
+
+// blocksQuestionDomain reports whether reason makes the question's own domain
+// name an unactionable proposal on the same log entry.
+//
+// Only the question name is suppressed. Owner names and targets from the same
+// entry's answers are still recorded: those are observations about the
+// response, and a different, fixable exchange may depend on them -- a target
+// first seen in an exchange that can never be unblocked is still the target a
+// later SRV lookup needs. Message-level failures (malformed messages,
+// additional records) are absent for the same reason: they say nothing about
+// whether the name itself is worth allowing.
+//
+// Like classifyReason this inspects only the text before the first double
+// quote, so a domain name containing a blocker's wording cannot trigger it.
+func blocksQuestionDomain(reason string) bool {
+	prefix := reason
+	if before, _, ok := strings.Cut(reason, "\""); ok {
+		prefix = before
+	}
+	for _, blocker := range questionBlockers {
+		if strings.Contains(prefix, blocker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ingestReason turns one rejection reason into a candidate or a note. qtype is
 // the question's RR type (as Egress Eddie logged it), used to strip a name's
 // prefix labels only when Egress Eddie would have. seen is the per-entry dedup
-// set (see ingest).
-func (ff *filterFindings) ingestReason(reason, qname, qtype, src string, seen map[string]struct{}) {
+// set (see ingest). blocked reports whether a sibling reason on the same entry
+// refused the question itself, in which case the question's domain is dropped
+// rather than proposed (see blocksQuestionDomain).
+func (ff *filterFindings) ingestReason(reason, qname, qtype, src string, seen map[string]struct{}, blocked bool) {
 	quoted := firstQuoted(reason)
 
-	switch classifyReason(reason) {
+	kind := classifyReason(reason)
+	if blocked && kind == reasonQuestionDomain {
+		// The name is real, but allowing it would not unblock anything; the
+		// blocking reason is recorded as a note in its own iteration, and that
+		// note names the domain, so nothing is hidden from the operator.
+		return
+	}
+
+	switch kind {
 	case reasonQuestionDomain:
 		// The rejected name is the question; strip it the way Egress Eddie
 		// strips a name of this question type before matching it.
@@ -515,11 +569,11 @@ func stripsPrefixLabels(rrType string) bool {
 // strips it, which depends on the answer's RR type rather than the question's.
 func answerRRType(reason string) string {
 	const marker = "of RR type "
-	i := strings.Index(reason, marker)
-	if i < 0 {
+	_, after, ok := strings.Cut(reason, marker)
+	if !ok {
 		return ""
 	}
-	rest := reason[i+len(marker):]
+	rest := after
 	if end := strings.IndexAny(rest, " :"); end >= 0 {
 		return rest[:end]
 	}
