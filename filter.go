@@ -517,6 +517,18 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		defer f.sem.Release(1)
 	}
 
+	// skip unpacking again if the message was never unpacked originally,
+	// this should only be possible in tests where handleRequest is called
+	// with a request directly
+	if len(req.Data) > 0 {
+		// the server will stop unpacking at the question section but we
+		// want to unpack everything to check it thoroughly
+		req.Options = dns.MsgOptionUnpack
+		if err := req.Unpack(); err != nil {
+			return nil, disallowedError(fmt.Errorf("%w: unpacking request: %w", errMalformed, err))
+		}
+	}
+
 	errGate := f.newErrorGate()
 	ri, reqRes, err := f.validateRequest(req)
 	if err != nil && errGate.stop(err) {

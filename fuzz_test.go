@@ -151,6 +151,10 @@ func FuzzHandler(f *testing.F) {
 			t.Fatalf("unexpected response rcode: %d", sentResp.Rcode)
 		}
 
+		// responses over TCP should never be truncated
+		if !udpUpstream && sentResp.Truncated {
+			t.Fatal("unexpected truncated response over TCP")
+		}
 		// pseudo and additional records should always be stripped out
 		if len(sentResp.Pseudo) > 0 {
 			t.Fatalf("unexpected pseudo records in response: %d", len(sentResp.Pseudo))
