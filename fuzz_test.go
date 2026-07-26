@@ -86,23 +86,25 @@ func FuzzHandler(f *testing.F) {
 			MinTTL:           new(30 * time.Second),
 			MaxTTL:           new(24 * time.Hour),
 			DisallowedAction: "refusedRcode",
-			AllowedDomains:   []string{allowedDomain, "bar", "baz.barf", "*.domain.org", "num[2-7].bers.lab"},
-			AllowedTargets:   []string{allowedTarget},
+			SubFilterOptions: SubFilterOptions{
+				AllowedDomains: []string{allowedDomain, "bar", "baz.barf", "*.domain.org", "num[2-7].bers.lab"},
+				AllowedTargets: []string{allowedTarget},
+			},
 		}},
-		sender:          sender,
-		enforcerCreator: func(*FilterOptions) (Enforcer, error) { return me, nil },
+		sender:   sender,
+		enforcer: me,
 	}
 	if err := checkConfig(config); err != nil {
 		f.Fatalf("checking config: %v", err)
 	}
 
-	servers, err := CreateServers(logger, config, false, *debugLogging)
+	filters, err := CreateFilters(logger, config, false, *debugLogging)
 	if err != nil {
 		f.Fatalf("creating servers: %v", err)
 	}
-	f.Cleanup(func() { CloseServers(servers) })
+	f.Cleanup(func() { StopFilters(filters) })
 
-	filter := &servers[0].filter
+	filter := filters[0]
 	w := NewMockResponseWriter("mock")
 
 	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream bool) {
@@ -196,15 +198,11 @@ func FuzzHandler(f *testing.F) {
 		if len(wantAllowedIPs) != me.Len() {
 			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(wantAllowedIPs), me.Len())
 		}
+
+		allowedIPs := me.Snapshot()
 		for ip := range wantAllowedIPs {
-			if ip.Is4() {
-				if _, ok := me.ipv4[ip]; !ok {
-					t.Fatalf("IPv4 %s is not allowed", ip)
-				}
-			} else {
-				if _, ok := me.ipv6[ip]; !ok {
-					t.Fatalf("IPv6 %s is not allowed", ip)
-				}
+			if _, ok := allowedIPs[ip]; !ok {
+				t.Errorf("IP %s is not allowed", ip)
 			}
 		}
 	})

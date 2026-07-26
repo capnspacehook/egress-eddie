@@ -69,41 +69,20 @@ type Config struct {
 	// enforcerCreator returns an enforcer that can allow IPs for a
 	// limited time; it can be overridden to allow tests to mock
 	// nftables sets.
-	enforcerCreator func(opts *FilterOptions) (Enforcer, error)
+	enforcer Enforcer
 }
 
 func (c *Config) SetSender(sender resolve.DNSSender) {
 	c.sender = sender
 }
 
-func (c *Config) SetEnforcerCreator(create func(opts *FilterOptions) (Enforcer, error)) {
-	c.enforcerCreator = create
+func (c *Config) SetEnforcer(enforcer Enforcer) {
+	c.enforcer = enforcer
 }
 
 type FilterOptions struct {
 	Name       string `toml:"name,omitempty"`
 	ListenPort uint16 `toml:"listenPort,omitempty"`
-
-	// AllowAllDomains allows all domains and targets and adds all IPs
-	// in A and AAAA answers to the appropriate nftables sets. This can
-	// be useful when a service or daemon you want to filter needs to
-	// connect to arbitrary domains, but still shouldn't be allowed to
-	// connect to arbitrary IPs without resolving them first, and you
-	// also want to use Egress Eddie's DNS validation and stripping.
-	AllowAllDomains bool `toml:"allowAllDomains,omitempty"`
-	// MinTTL is the minimum TTL to allow for responses from upstream.
-	MinTTL *time.Duration `toml:"minTTL,omitempty"`
-	// MaxTTL is the maximum TTL to allow for responses from upstream.
-	MaxTTL *time.Duration `toml:"maxTTL,omitempty"`
-	// DisallowedAction is the action to be taken when a request from
-	// a client or response from upstream is disallowed. The possible
-	// actions are:
-	// - drop: drop the request
-	// - refusedRcode: return a response with a REFUSED rcode
-	// - nxdomainRcode: return a response with a NXDOMAIN rcode
-	//
-	// If this is unset, the default is to drop.
-	DisallowedAction string `toml:"disallowedAction,omitempty"`
 
 	// MaxInFlightRequests is the maximum number of forwarded requests
 	// to upstream resolvers that can be in-flight at once.
@@ -118,14 +97,21 @@ type FilterOptions struct {
 	// won't be set.
 	MaxTCPConnections *uint `toml:"maxTCPConnections,omitempty"`
 
-	// AllowedDomains is a list of domains that are allowed to be in
-	// requests and upstream responses.
-	AllowedDomains []string `toml:"allowedDomains,omitempty"`
-	// AllowedTargets is a list of targets that are allowed to be in
-	// requests and upstream responses. "Targets" in this context are
-	// what is in CNAME/SRV/HTTPS/SVCB answers.
-	AllowedTargets []string `toml:"allowedTargets,omitempty"`
+	// MinTTL is the minimum TTL to allow for responses from upstream.
+	MinTTL *time.Duration `toml:"minTTL,omitempty"`
+	// MaxTTL is the maximum TTL to allow for responses from upstream.
+	MaxTTL *time.Duration `toml:"maxTTL,omitempty"`
+	// DisallowedAction is the action to be taken when a request from
+	// a client or response from upstream is disallowed. The possible
+	// actions are:
+	// - drop: drop the request
+	// - refusedRcode: return a response with a REFUSED rcode
+	// - nxdomainRcode: return a response with a NXDOMAIN rcode
+	//
+	// If this is unset, the default is to drop.
+	DisallowedAction string `toml:"disallowedAction,omitempty"`
 
+	// TODO: move to subfilters
 	// AllowedAnswerCIDRs is a list of IPv4/IPv6 CIDRs that are allowed
 	// to be in A/AAAA answers.
 	AllowedAnswerCIDRs []netip.Prefix `toml:"allowedAnswerCIDRs,omitempty"`
@@ -133,10 +119,32 @@ type FilterOptions struct {
 	// allowed to be in A/AAAA answers.
 	DisallowedAnswerCIDRs []netip.Prefix `toml:"disallowedAnswerCIDRs,omitempty"`
 
-	// TODO: move these to another struct that embeds FilterOptions?
+	SubFilterOptions
+
+	SubFilters []SubFilterOptions `toml:"subFilters,omitempty"`
+
+	action     disallowedAction
 	minTTLSecs uint32
 	maxTTLSecs uint32
-	action     disallowedAction
+}
+
+type SubFilterOptions struct {
+	Name string `toml:"name,omitempty"`
+
+	// AllowAllDomains allows all domains and targets and adds all IPs
+	// in A and AAAA answers to the appropriate nftables sets. This can
+	// be useful when a service or daemon you want to filter needs to
+	// connect to arbitrary domains, but still shouldn't be allowed to
+	// connect to arbitrary IPs without resolving them first, and you
+	// also want to use Egress Eddie's DNS validation and stripping.
+	AllowAllDomains bool `toml:"allowAllDomains,omitempty"`
+	// AllowedDomains is a list of domains that are allowed to be in
+	// requests and upstream responses.
+	AllowedDomains []string `toml:"allowedDomains,omitempty"`
+	// AllowedTargets is a list of targets that are allowed to be in
+	// requests and upstream responses. "Targets" in this context are
+	// what is in CNAME/SRV/HTTPS/SVCB answers.
+	AllowedTargets []string `toml:"allowedTargets,omitempty"`
 
 	allowedDomainMatchers []glob.Glob
 	allowedTargetMatchers []glob.Glob
@@ -249,8 +257,8 @@ func checkConfig(config *Config) error {
 	}
 
 	var (
-		filterNames  = make(map[string]int)
-		filterQueues = make(map[uint16]string)
+		filterNames = make(map[string]int, len(config.Filters))
+		filterPorts = make(map[uint16]string)
 	)
 
 	// check individual filter options
@@ -258,26 +266,26 @@ func checkConfig(config *Config) error {
 		if filterOpt.Name == "" {
 			return fmt.Errorf(`filter #%d: "name" must be set`, i)
 		}
+		if idx, ok := filterNames[filterOpt.Name]; ok {
+			return fmt.Errorf(`filter #%d: filter name %q is already used by filter #%d`, i, filterOpt.Name, idx)
+		}
 
 		if filterOpt.ListenPort == 0 {
 			return fmt.Errorf(`filter %q: "listenPort" must be set`, filterOpt.Name)
 		}
-		if filterOpt.MaxInFlightRequests == nil {
-			config.Filters[i].MaxInFlightRequests = new(defaultInFlightRequests)
-		}
-		if filterOpt.MaxTCPConnections == nil {
-			config.Filters[i].MaxTCPConnections = new(defaultTCPConns)
+		if name, ok := filterPorts[filterOpt.ListenPort]; ok {
+			return fmt.Errorf(`filter %q: "listenPort" %d is already used by filter %q`, filterOpt.Name, filterOpt.ListenPort, name)
 		}
 
-		if len(filterOpt.AllowedDomains) == 0 && !filterOpt.AllowAllDomains {
-			return fmt.Errorf(`filter %q: "allowedDomains" must not be empty`, filterOpt.Name)
+		if filterOpt.MaxInFlightRequests == nil {
+			filterOpt.MaxInFlightRequests = new(defaultInFlightRequests)
 		}
-		if len(filterOpt.AllowedDomains) > 0 && filterOpt.AllowAllDomains {
-			return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, filterOpt.Name)
+		if filterOpt.MaxTCPConnections == nil {
+			filterOpt.MaxTCPConnections = new(defaultTCPConns)
 		}
 
 		if filterOpt.MinTTL == nil || *filterOpt.MinTTL == 0 {
-			config.Filters[i].MinTTL = new(defaultMinTTL)
+			filterOpt.MinTTL = new(defaultMinTTL)
 		} else {
 			if *filterOpt.MinTTL < 0 {
 				return fmt.Errorf(`filter %q: "minTTL" must be a positive duration`, filterOpt.Name)
@@ -287,7 +295,7 @@ func checkConfig(config *Config) error {
 			}
 		}
 		if filterOpt.MaxTTL == nil || *filterOpt.MaxTTL == 0 {
-			config.Filters[i].MaxTTL = new(defaultMaxTTL)
+			filterOpt.MaxTTL = new(defaultMaxTTL)
 		} else {
 			if *filterOpt.MaxTTL < 0 {
 				return fmt.Errorf(`filter %q: "maxTTL" must be a positive duration`, filterOpt.Name)
@@ -296,64 +304,23 @@ func checkConfig(config *Config) error {
 				return fmt.Errorf(`filter %q: "maxTTL" must be at least 1 second`, filterOpt.Name)
 			}
 		}
-		if *config.Filters[i].MinTTL > *config.Filters[i].MaxTTL {
+		if *filterOpt.MinTTL > *filterOpt.MaxTTL {
 			return fmt.Errorf(`filter %q: "minTTL" must be less than or equal to "maxTTL"`, filterOpt.Name)
 		}
 
-		config.Filters[i].minTTLSecs = uint32(*config.Filters[i].MinTTL / time.Second)
-		config.Filters[i].maxTTLSecs = uint32(*config.Filters[i].MaxTTL / time.Second)
+		filterOpt.minTTLSecs = uint32(*filterOpt.MinTTL / time.Second)
+		filterOpt.maxTTLSecs = uint32(*filterOpt.MaxTTL / time.Second)
 
 		if filterOpt.DisallowedAction != "" {
 			switch strings.ToLower(filterOpt.DisallowedAction) {
 			case "drop":
-				config.Filters[i].action = drop
+				filterOpt.action = drop
 			case "refusedrcode":
-				config.Filters[i].action = refuseRcode
+				filterOpt.action = refuseRcode
 			case "nxdomainrcode":
-				config.Filters[i].action = nxdomainRcode
+				filterOpt.action = nxdomainRcode
 			default:
 				return fmt.Errorf(`filter %q: valid values for "disallowedAction" are "drop", "refusedRcode", or "nxdomainRcode"`, filterOpt.Name)
-			}
-		}
-
-		for j, name := range filterOpt.AllowedDomains {
-			isPattern := strings.ContainsAny(name, globTokens)
-			if !isPattern {
-				if err := validLowerDomainName(name); err != nil {
-					return fmt.Errorf("filter %q: allowed domain name %q is invalid: domain name %w", filterOpt.Name, name, err)
-				}
-			}
-
-			g, err := createDomainMatcher(name)
-			if err != nil {
-				return fmt.Errorf("filter %q: compiling allowed domain name pattern %q: %w", filterOpt.Name, name, err)
-			}
-			config.Filters[i].allowedDomainMatchers = append(config.Filters[i].allowedDomainMatchers, g)
-
-			if containsAfter(filterOpt.AllowedDomains, name, j) {
-				return fmt.Errorf("filter %q: allowed domain name %q is specified more than once", filterOpt.Name, name)
-			}
-		}
-
-		for j, name := range filterOpt.AllowedTargets {
-			isPattern := strings.ContainsAny(name, globTokens)
-			if !isPattern {
-				if err := validLowerDomainName(name); err != nil {
-					return fmt.Errorf("filter %q: allowed target name %q is invalid: domain name %w", filterOpt.Name, name, err)
-				}
-			}
-
-			g, err := createDomainMatcher(name)
-			if err != nil {
-				return fmt.Errorf("filter %q: compiling allowed target name pattern %q: %w", filterOpt.Name, name, err)
-			}
-			config.Filters[i].allowedTargetMatchers = append(config.Filters[i].allowedTargetMatchers, g)
-
-			if slices.Contains(filterOpt.AllowedDomains, name) {
-				return fmt.Errorf("filter %q: allowed target name %q is specified as an allowed domain name as well", filterOpt.Name, name)
-			}
-			if containsAfter(filterOpt.AllowedTargets, name, j) {
-				return fmt.Errorf("filter %q: allowed target name %q is specified more than once", filterOpt.Name, name)
 			}
 		}
 
@@ -377,20 +344,88 @@ func checkConfig(config *Config) error {
 			}
 		}
 
-		if idx, ok := filterNames[filterOpt.Name]; ok {
-			return fmt.Errorf(`filter #%d: filter name %q is already used by filter #%d`, i, filterOpt.Name, idx)
-		}
-		if filterOpt.ListenPort != 0 {
-			if name, ok := filterQueues[filterOpt.ListenPort]; ok {
-				return fmt.Errorf(`filter %q: "listenPort" %d is already used by filter %q`, filterOpt.Name, filterOpt.ListenPort, name)
+		// treat an embedded sub filter as a single sub filter
+		if len(filterOpt.SubFilters) == 0 {
+			// TODO: make nftables sets handle empty name
+			filterOpt.SubFilterOptions.Name = "default"
+			filterOpt.SubFilters = []SubFilterOptions{filterOpt.SubFilterOptions}
+			filterOpt.SubFilterOptions = SubFilterOptions{}
+		} else if len(filterOpt.SubFilters) > 64 {
+			return fmt.Errorf(`filter %q: too many subfilters, maximum is 64`, filterOpt.Name)
+		} else {
+			defaultSF := filterOpt.SubFilterOptions
+			if defaultSF.Name != "" || defaultSF.AllowAllDomains || len(defaultSF.AllowedDomains) > 0 || len(defaultSF.AllowedTargets) > 0 {
+				return fmt.Errorf(`filter %q: filter options must not be set when subfilters are specified`, filterOpt.Name)
 			}
 		}
 
-		filterNames[filterOpt.Name] = i
-		if filterOpt.ListenPort != 0 {
-			filterQueues[filterOpt.ListenPort] = filterOpt.Name
+		subFilterNames := make(map[string]int, len(filterOpt.SubFilters))
+		for j, subFilterOpt := range filterOpt.SubFilters {
+			if subFilterOpt.Name == "" {
+				return fmt.Errorf(`filter "%s.#%d": "name" must be set`, filterOpt.Name, j)
+			}
+			if idx, ok := subFilterNames[subFilterOpt.Name]; ok {
+				return fmt.Errorf(`filter %q: subfilter name %q is already used by subfilter "%s.#%d"`, filterOpt.Name, subFilterOpt.Name, filterOpt.Name, idx)
+			}
+			combinedName := filterOpt.Name + "." + subFilterOpt.Name
+
+			if len(subFilterOpt.AllowedDomains) == 0 && !subFilterOpt.AllowAllDomains {
+				return fmt.Errorf(`filter %q: "allowedDomains" must not be empty`, combinedName)
+			}
+			if len(subFilterOpt.AllowedDomains) > 0 && subFilterOpt.AllowAllDomains {
+				return fmt.Errorf(`filter %q: "allowedDomains" must be empty when "allowAllDomains" is true`, combinedName)
+			}
+
+			subFilterOpt.allowedDomainMatchers = make([]glob.Glob, len(subFilterOpt.AllowedDomains))
+			for k, name := range subFilterOpt.AllowedDomains {
+				isPattern := strings.ContainsAny(name, globTokens)
+				if !isPattern {
+					if err := validLowerDomainName(name); err != nil {
+						return fmt.Errorf("filter %q: allowed domain name %q is invalid: domain name %w", combinedName, name, err)
+					}
+				}
+
+				g, err := createDomainMatcher(name)
+				if err != nil {
+					return fmt.Errorf("filter %q: compiling allowed domain name pattern %q: %w", combinedName, name, err)
+				}
+				subFilterOpt.allowedDomainMatchers[k] = g
+
+				if containsAfter(subFilterOpt.AllowedDomains, name, k) {
+					return fmt.Errorf("filter %q: allowed domain name %q is specified more than once", combinedName, name)
+				}
+			}
+
+			subFilterOpt.allowedTargetMatchers = make([]glob.Glob, len(subFilterOpt.AllowedTargets))
+			for k, name := range subFilterOpt.AllowedTargets {
+				isPattern := strings.ContainsAny(name, globTokens)
+				if !isPattern {
+					if err := validLowerDomainName(name); err != nil {
+						return fmt.Errorf("filter %q: allowed target name %q is invalid: domain name %w", combinedName, name, err)
+					}
+				}
+
+				g, err := createDomainMatcher(name)
+				if err != nil {
+					return fmt.Errorf("filter %q: compiling allowed target name pattern %q: %w", combinedName, name, err)
+				}
+				subFilterOpt.allowedTargetMatchers[k] = g
+
+				if slices.Contains(subFilterOpt.AllowedDomains, name) {
+					return fmt.Errorf("filter %q: allowed target name %q is specified as an allowed domain name as well", combinedName, name)
+				}
+				if containsAfter(subFilterOpt.AllowedTargets, name, k) {
+					return fmt.Errorf("filter %q: allowed target name %q is specified more than once", combinedName, name)
+				}
+			}
+
+			subFilterNames[subFilterOpt.Name] = j
+			filterOpt.SubFilters[j] = subFilterOpt
 		}
 
+		filterNames[filterOpt.Name] = i
+		filterPorts[filterOpt.ListenPort] = filterOpt.Name
+		config.Filters[i] = filterOpt
 	}
 
 	return nil

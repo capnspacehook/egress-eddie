@@ -2,28 +2,33 @@ package egresseddie
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 
 	"pgregory.net/rapid"
 )
 
 var (
-	domainMembers   []rune
-	genDomainMember *rapid.Generator[rune]
+	domainMembers        []rune
+	lowerDomainMembers   []rune
+	genDomainMember      *rapid.Generator[rune]
+	genLowerDomainMember *rapid.Generator[rune]
 )
 
 func init() {
 	for r := 'a'; r <= 'z'; r++ {
-		domainMembers = append(domainMembers, r)
-	}
-	for r := 'A'; r <= 'Z'; r++ {
-		domainMembers = append(domainMembers, r)
+		lowerDomainMembers = append(lowerDomainMembers, r)
 	}
 	for r := '0'; r <= '9'; r++ {
+		lowerDomainMembers = append(lowerDomainMembers, r)
+	}
+	domainMembers = slices.Clone(lowerDomainMembers)
+	for r := 'A'; r <= 'Z'; r++ {
 		domainMembers = append(domainMembers, r)
 	}
 
 	genDomainMember = rapid.SampledFrom(domainMembers)
+	genLowerDomainMember = rapid.SampledFrom(lowerDomainMembers)
 }
 
 type PrefixedDomainName struct {
@@ -70,6 +75,14 @@ func GenPrefixedDomainName() *rapid.Generator[PrefixedDomainName] {
 }
 
 func GenDomainName() *rapid.Generator[string] {
+	return genDomainName(genDomainMember)
+}
+
+func GenLowerDomainName() *rapid.Generator[string] {
+	return genDomainName(genLowerDomainMember)
+}
+
+func genDomainName(nameGen *rapid.Generator[rune]) *rapid.Generator[string] {
 	return rapid.Custom(func(t *rapid.T) string {
 		var sb strings.Builder
 
@@ -80,7 +93,7 @@ func GenDomainName() *rapid.Generator[string] {
 		for i := range numLabels {
 			labelLen := rapid.IntRange(1, maxLen).Draw(t, "labelLen")
 			for range labelLen {
-				sb.WriteRune(genDomainMember.Draw(t, "domainMember"))
+				sb.WriteRune(nameGen.Draw(t, "domainMember"))
 			}
 
 			if i != numLabels-1 {

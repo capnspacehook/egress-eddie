@@ -2,6 +2,8 @@ package egresseddie
 
 import (
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +19,8 @@ import (
 
 	"github.com/capnspacehook/egress-eddie/timedcache"
 )
+
+var answerIP = netip.MustParseAddr("93.184.216.34")
 
 func TestDomainAllowed(t *testing.T) {
 	t.Parallel()
@@ -51,12 +55,13 @@ func testDomainAllowed(t *rapid.T) {
 	}
 
 	f := &filter{
-		opts: &FilterOptions{
-			allowedDomainMatchers: []glob.Glob{matcher, subMatcher},
-		},
+		subFilters: []subFilter{{
+			opts: &SubFilterOptions{
+				allowedDomainMatchers: []glob.Glob{matcher, subMatcher},
+			},
+			allowedTargets: timedcache.New[string, struct{}](zap.NewNop()),
+		}},
 		logger: zap.NewNop(),
-
-		allowedTargets: timedcache.New[string, struct{}](zap.NewNop()),
 	}
 
 	if !domainAllowed(t, f, strings.ToLower(allowedDomain)) {
@@ -109,14 +114,249 @@ func testDomainAllowed(t *rapid.T) {
 func domainAllowed(t *rapid.T, f *filter, domain string) bool {
 	t.Helper()
 
-	ok, err := f.domainAllowed(domain)
+	ok, err := f.domainAllowed(domain, matchAllDomains)
 	if err != nil {
 		t.Log(err)
 	}
-	return ok
+	return ok.any()
 }
 
-var answerIP = netip.MustParseAddr("93.184.216.34")
+func TestAnswerHandling(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, testAnswerHandling)
+}
+
+func testAnswerHandling(t *rapid.T) {
+	me := NewMockEnforcer()
+	sender := &MockSender{}
+
+	numSubFilters := rapid.IntRange(2, 5).Draw(t, "numSubFilters")
+	subOpts := make([]SubFilterOptions, numSubFilters)
+	for i := range numSubFilters {
+		subOpts[i] = SubFilterOptions{
+			Name: strconv.Itoa(i),
+		}
+		// ensure at least one subfilter is not allowing all domains
+		if i != 0 && rapid.IntRange(0, 4).Draw(t, "allowAllDomains") == 0 {
+			subOpts[i].AllowAllDomains = true
+			continue
+		}
+
+		numAllowedDomains := rapid.IntRange(1, 5).Draw(t, "numAllowedDomains")
+		subOpts[i].AllowedDomains = make([]string, numAllowedDomains)
+		for j := range numAllowedDomains {
+			subOpts[i].AllowedDomains[j] = genAllowedName(t, i, subOpts[i].AllowedDomains, subOpts, false)
+		}
+		numAllowedTargets := rapid.IntRange(1, 5).Draw(t, "numAllowedTargets")
+		subOpts[i].AllowedTargets = make([]string, numAllowedTargets)
+		for j := range numAllowedTargets {
+			subOpts[i].AllowedTargets[j] = genAllowedName(t, i, subOpts[i].AllowedTargets, subOpts, true)
+		}
+	}
+
+	config := &Config{
+		TableName: "egress-eddie",
+		Filters: []FilterOptions{{
+			Name:             "test",
+			ListenPort:       53, // unused but set to satisfy checkConfig
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			// allow all IP addresses in answers
+			AllowedAnswerCIDRs: []netip.Prefix{
+				netip.MustParsePrefix("0.0.0.0/0"),
+				netip.MustParsePrefix("::/0"),
+			},
+			SubFilters: subOpts,
+		}},
+		sender:   sender,
+		enforcer: me,
+	}
+	if err := checkConfig(config); err != nil {
+		t.Fatalf("checking config: %v", err)
+	}
+	permissive := rapid.Bool().Draw(t, "permissive")
+
+	filters, err := CreateFilters(zap.NewNop(), config, permissive, false)
+	if err != nil {
+		t.Fatalf("creating filters: %v", err)
+	}
+	t.Cleanup(func() { StopFilters(filters) })
+	f := filters[0]
+
+	var req *dns.Msg
+	qType := rapid.SampledFrom(allowedRRTypes).Draw(t, "qType")
+	if rapid.IntRange(0, 9).Draw(t, "reqMatches") != 0 {
+		sf := rapid.SampledFrom(subOpts).Filter(func(sfo SubFilterOptions) bool {
+			return !sfo.AllowAllDomains
+		}).Draw(t, "subFilter")
+		domain := rapid.SampledFrom(sf.AllowedDomains).Draw(t, "domain")
+		req = dns.NewMsg(domain, qType)
+	} else {
+		req = dns.NewMsg(GenDomainName().Draw(t, "domain"), qType)
+	}
+
+	reqInfo, combinedReqRes, err := f.validateRequest(req)
+	// ignore errors about domain names not being allowed
+	// TODO: return concrete error type here to check
+	if err != nil && !strings.Contains(err.Error(), "domain name ") {
+		t.Fatalf("validating request: %v", err)
+	}
+
+	resp, respIPs := genResponse(t, req, subOpts)
+	combinedIPs, _, err := f.validateResponse(reqInfo, resp, combinedReqRes, false)
+	if err != nil && !strings.Contains(err.Error(), "domain name ") {
+		t.Fatalf("validating response: %v", err)
+	}
+
+	// all allowed IPs should be IPs in the response and only be allowed
+	// by a subset of the subfilters that matched the request
+	for ip, me := range combinedIPs {
+		if !slices.Contains(respIPs, ip) {
+			t.Errorf("allowed IP %s is not in the response", ip)
+		}
+		if me.ttl == 0 {
+			t.Errorf("allowed IP %s has a zero TTL", ip)
+		}
+		for i := range subOpts {
+			if me.res.get(i) && !combinedReqRes.get(i) {
+				t.Errorf("IP %s is allowed by subfilter %d but not by the request", ip, i)
+			}
+		}
+	}
+
+	// validate the response with each subfilter individually; the allowed
+	// IPs of each subfilter should be a subset of what was allowed when
+	// validated by all the subfilters combined, and validating with all
+	// subfilters should never match an IP to a subfilter that the subfilter
+	// won't by itself.
+	subFilters := slices.Clone(f.subFilters)
+	f.subFilters = f.subFilters[:1]
+	for i := range subFilters {
+		f.subFilters[0] = subFilters[i]
+
+		reqInfo, reqRes, err := f.validateRequest(req)
+		// ignore errors about domain names not being allowed
+		if err != nil && !strings.Contains(err.Error(), "domain name ") {
+			t.Fatalf("validating request: %v", err)
+		}
+		ips, _, err := f.validateResponse(reqInfo, resp, reqRes, false)
+		if err != nil && !strings.Contains(err.Error(), "domain name ") {
+			t.Fatalf("validating response: %v", err)
+		}
+
+		if permissive && len(ips) != len(combinedIPs) {
+			t.Fatalf("permissive subfilter %d: allowed IPs doesn't match combined IPs: %d != %d", i, len(ips), len(combinedIPs))
+		} else if !permissive && len(ips) > len(combinedIPs) {
+			t.Fatalf("subfilter %d: more allowed IPs than combined IPs: %d > %d", i, len(ips), len(combinedIPs))
+		}
+
+		for ip, mi := range ips {
+			combinedMi, ok := combinedIPs[ip]
+			if !ok {
+				t.Fatalf("allowed IP %s is not in combined IPs", ip)
+			}
+			if mi.ttl == 0 {
+				t.Errorf("allowed IP %s has a zero TTL", ip)
+			}
+			if mi.res.get(0) && !combinedMi.res.get(i) {
+				t.Errorf("subfilter %d: allowed IP %s is not allowed by combined IP", i, ip)
+			}
+			if !mi.res.get(0) && combinedMi.res.get(i) {
+				t.Errorf("subfilter %d: IP %s allowed by combined but not solo", i, ip)
+			}
+		}
+	}
+}
+
+func genAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []SubFilterOptions, target bool) string {
+	t.Helper()
+
+	filter := func(s string) bool {
+		ok := !slices.Contains(allowedNames, s)
+		if target && ok {
+			return !slices.Contains(subFilters[sfIdx].AllowedDomains, s)
+		}
+		return ok
+	}
+
+	if sfIdx > 0 && rapid.Bool().Draw(t, "drawOverlappingName") {
+		index := rapid.IntRange(0, sfIdx-1).Draw(t, "index")
+		if !subFilters[index].AllowAllDomains {
+			otherFilterAllowed := subFilters[index].AllowedDomains
+			if target {
+				otherFilterAllowed = subFilters[index].AllowedTargets
+			}
+			return rapid.SampledFrom(otherFilterAllowed).Filter(filter).Draw(t, "overlappingName")
+		}
+	}
+
+	return GenLowerDomainName().Filter(filter).Draw(t, "allowedName")
+}
+
+func genResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns.Msg, []netip.Addr) {
+	resp := dnsutil.SetReply(new(dns.Msg), req)
+	var ips []netip.Addr
+
+	numAnswers := rapid.IntRange(0, 5).Draw(t, "numAnswers")
+	resp.Answer = make([]dns.RR, numAnswers)
+	for i := range numAnswers {
+		rrType := rapid.SampledFrom(allowedRRTypes).Draw(t, "rrType")
+		rr := dns.TypeToRR[rrType]()
+		rr.Header().Name = genAnswerName(t, subFilters, false)
+		rr.Header().TTL = rapid.Uint32Range(0, 100_000).Draw(t, "ttl")
+		rr.Header().Class = dns.ClassINET
+
+		// TODO: add correct prefix labels
+		switch ans := rr.(type) {
+		case *dns.A:
+			addr := GenIPv4Addr().Draw(t, "a")
+			ans.A.Addr = addr
+			ips = append(ips, addr)
+		case *dns.AAAA:
+			addr := GenIPv6Addr().Draw(t, "aaaa")
+			ans.AAAA.Addr = addr
+			ips = append(ips, addr)
+		case *dns.CNAME:
+			ans.CNAME.Target = genAnswerName(t, subFilters, true)
+		case *dns.SRV:
+			ans.SRV.Target = genAnswerName(t, subFilters, true)
+		case *dns.HTTPS:
+			ans.SVCB.SVCB = rdata.SVCB{Target: genAnswerName(t, subFilters, true)}
+		case *dns.SVCB:
+			ans.SVCB.Target = genAnswerName(t, subFilters, true)
+		case *dns.MX:
+			ans.MX.Mx = genAnswerName(t, subFilters, true)
+		default:
+			t.Fatalf("unexpected RR type %T", ans)
+		}
+
+		resp.Answer[i] = rr
+	}
+
+	return resp, ips
+}
+
+func genAnswerName(t *rapid.T, subFilters []SubFilterOptions, target bool) string {
+	t.Helper()
+
+	if rapid.Bool().Draw(t, "drawOverlappingName") {
+		sf := rapid.SampledFrom(subFilters).Draw(t, "subFilter")
+		if !sf.AllowAllDomains {
+			allowedNames := sf.AllowedDomains
+			if target && rapid.Bool().Draw(t, "allowedTarget") {
+				allowedNames = sf.AllowedTargets
+			}
+
+			name := rapid.SampledFrom(allowedNames).Draw(t, "answerName")
+			return dnsutil.Fqdn(name)
+		}
+	}
+
+	name := GenLowerDomainName().Draw(t, "answerName")
+	return dnsutil.Fqdn(name)
+}
 
 // exchangeWant is what one mode should make of an exchange: the response the
 // client ends up with, whether the request ever reached upstream, how many IPs
@@ -317,20 +557,22 @@ func newFilter(t *testing.T, permissive bool) (*filter, *MockEnforcer, *MockSend
 			MinTTL:           new(30 * time.Second),
 			MaxTTL:           new(24 * time.Hour),
 			DisallowedAction: "refusedRcode",
-			AllowedDomains:   []string{allowedDomain},
-			AllowedTargets:   []string{allowedTarget},
+			SubFilterOptions: SubFilterOptions{
+				AllowedDomains: []string{allowedDomain},
+				AllowedTargets: []string{allowedTarget},
+			},
 		}},
-		sender:          sender,
-		enforcerCreator: func(*FilterOptions) (Enforcer, error) { return me, nil },
+		sender:   sender,
+		enforcer: me,
 	}
 	is.NoErr(checkConfig(config))
 
 	core, logs := observer.New(zap.InfoLevel)
-	servers, err := CreateServers(zap.New(core), config, permissive, false)
+	filters, err := CreateFilters(zap.New(core), config, permissive, false)
 	is.NoErr(err)
-	t.Cleanup(func() { CloseServers(servers) })
+	t.Cleanup(func() { StopFilters(filters) })
 
-	return &servers[0].filter, me, sender, logs
+	return filters[0], me, sender, logs
 }
 
 // rejectionReasons pulls the reasons off a rejection log entry. Egress Eddie

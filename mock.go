@@ -18,7 +18,6 @@ import (
 	"strings"
 
 	"codeberg.org/miekg/dns"
-	"go.uber.org/zap"
 )
 
 // enable to expand the fuzzing seed corpus
@@ -36,70 +35,113 @@ var (
 	defaultAddr = netip.MustParseAddr("127.0.0.1")
 )
 
-// MockEnforcer is an enforcer that records the IPs and TTLs it was asked to
-// allow instead of writing them to nftables sets. It panics if an IP is added
-// with a zero TTL: the real nftables sets are created with `flags timeout`, so
-// a zero timeout would mean "never expires", which can never legitimately
-// happen because clampTTL floors every TTL at the configured minTTL (>= 1s).
 type MockEnforcer struct {
-	ipv4 map[netip.Addr]uint32
-	ipv6 map[netip.Addr]uint32
+	beginErr error
 
-	err error
+	subEnforcers []*MockSubEnforcer
 }
 
+type MockSubEnforcer struct {
+	name string
+
+	ipv4 map[netip.Addr]uint32
+	ipv6 map[netip.Addr]uint32
+}
+
+type MockEnforcerBatch struct{}
+
 func NewMockEnforcer() *MockEnforcer {
-	return &MockEnforcer{
-		ipv4: make(map[netip.Addr]uint32),
-		ipv6: make(map[netip.Addr]uint32),
-	}
+	return new(MockEnforcer)
 }
 
 // SetErr injects an error to be returned by subsequent addIPs calls, or
 // clears a previously injected one when err is nil. A failing enforcer must
 // record nothing, so the injected error is returned before any IP is added.
-func (m *MockEnforcer) SetErr(err error) {
-	m.err = err
+func (m *MockEnforcer) SetBeginErr(err error) {
+	m.beginErr = err
 }
 
-func (m *MockEnforcer) AddIPs(_ *zap.Logger, ipv4ToAllow, ipv6ToAllow map[netip.Addr]uint32) error {
-	if m.err != nil {
-		return m.err
+func (m *MockEnforcer) AddSubEnforcer(name string) (SubEnforcer, error) {
+	se := &MockSubEnforcer{
+		name: name,
+		ipv4: make(map[netip.Addr]uint32),
+		ipv6: make(map[netip.Addr]uint32),
 	}
+	m.subEnforcers = append(m.subEnforcers, se)
+	return se, nil
+}
 
-	for ip, ttl := range ipv4ToAllow {
-		if ttl == 0 {
-			panic(fmt.Sprintf("enforcer: IPv4 address %s added with a zero TTL", ip))
-		}
-		m.ipv4[ip] = ttl
+func (m *MockEnforcer) Begin() (EnforcerBatch, error) {
+	if m.beginErr != nil {
+		return nil, m.beginErr
 	}
-	for ip, ttl := range ipv6ToAllow {
-		if ttl == 0 {
-			panic(fmt.Sprintf("enforcer: IPv6 address %s added with a zero TTL", ip))
-		}
-		m.ipv6[ip] = ttl
-	}
+	return new(MockEnforcerBatch), nil
+}
 
-	return nil
+func (m *MockEnforcer) Len() (l int) {
+	for _, se := range m.subEnforcers {
+		l += se.Len()
+	}
+	return l
 }
 
 // Snapshot returns a copy of every IP added so far, keyed to its TTL. IPv4 and
 // IPv6 keys never collide, so they're merged into one map.
 func (m *MockEnforcer) Snapshot() map[netip.Addr]uint32 {
-	out := make(map[netip.Addr]uint32, len(m.ipv4)+len(m.ipv6))
+	out := make(map[netip.Addr]uint32, m.Len())
+	for _, se := range m.subEnforcers {
+		maps.Copy(out, se.ipv4)
+		maps.Copy(out, se.ipv6)
+	}
+	return out
+}
+
+func (m *MockEnforcer) Clear() {
+	for _, se := range m.subEnforcers {
+		clear(se.ipv4)
+		clear(se.ipv6)
+	}
+	m.beginErr = nil
+}
+
+func (m *MockSubEnforcer) Name() string {
+	return m.name
+}
+
+func (m *MockSubEnforcer) Len() int {
+	return len(m.ipv4) + len(m.ipv6)
+}
+
+func (m *MockSubEnforcer) Snapshot() map[netip.Addr]uint32 {
+	out := make(map[netip.Addr]uint32, m.Len())
 	maps.Copy(out, m.ipv4)
 	maps.Copy(out, m.ipv6)
 	return out
 }
 
-func (m *MockEnforcer) Len() int {
-	return len(m.ipv4) + len(m.ipv6)
+func (m *MockEnforcerBatch) Allow(subEnforcer SubEnforcer, ipsToAllow map[netip.Addr]uint32) error {
+	se, ok := subEnforcer.(*MockSubEnforcer)
+	if !ok {
+		return fmt.Errorf("unexpected type for sub enforcer: %T", subEnforcer)
+	}
+
+	for ip, ttl := range ipsToAllow {
+		if ttl == 0 {
+			panic(fmt.Sprintf("enforcer: IP address %s added with a zero TTL", ip))
+		}
+
+		if ip.Is4() {
+			se.ipv4[ip] = ttl
+		} else {
+			se.ipv6[ip] = ttl
+		}
+	}
+
+	return nil
 }
 
-func (m *MockEnforcer) Clear() {
-	clear(m.ipv4)
-	clear(m.ipv6)
-	m.err = nil
+func (m *MockEnforcerBatch) Commit() error {
+	return nil
 }
 
 // MockSender is an in-process resolve.DNSSender. It returns a response built

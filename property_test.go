@@ -103,32 +103,34 @@ func testFilterState(t *rapid.T) {
 			Name: "prop",
 			// listenPort must be non-zero to pass checkConfig; the servers are
 			// never started so nothing is bound.
-			ListenPort:            53,
-			MinTTL:                new(time.Duration(minTTL) * time.Second),
-			MaxTTL:                new(time.Duration(maxTTL) * time.Second),
-			DisallowedAction:      actionString(action),
-			AllowedDomains:        []string{allowedDomain},
-			AllowedTargets:        []string{allowedTarget},
+			ListenPort:       53,
+			MinTTL:           new(time.Duration(minTTL) * time.Second),
+			MaxTTL:           new(time.Duration(maxTTL) * time.Second),
+			DisallowedAction: actionString(action),
+			SubFilterOptions: SubFilterOptions{
+				AllowedDomains: []string{allowedDomain},
+				AllowedTargets: []string{allowedTarget},
+			},
 			AllowedAnswerCIDRs:    allowedCIDRs,
 			DisallowedAnswerCIDRs: disallowedCIDRs,
 		}},
-		sender:          sender,
-		enforcerCreator: func(*FilterOptions) (Enforcer, error) { return me, nil },
+		sender:   sender,
+		enforcer: me,
 	}
 	if err := checkConfig(config); err != nil {
 		t.Fatalf("checking config: %v", err)
 	}
 
-	// Build the filter but never start the DNS servers; requests are handed
+	// Build the filter but never start the DNS filters; requests are handed
 	// straight to handleRequest with a mock ResponseWriter.
-	servers, err := CreateServers(logger, config, false, *debugLogging)
+	filters, err := CreateFilters(logger, config, false, *debugLogging)
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
-	t.Cleanup(func() { CloseServers(servers) })
+	t.Cleanup(func() { StopFilters(filters) })
 
-	f := &servers[0].filter
-	m := newModel(f.addrChecker, f.opts.minTTLSecs, f.opts.maxTTLSecs)
+	f := filters[0]
+	m := newModel(f.addrChecker, f.minTTLSecs, f.maxTTLSecs)
 	w := NewMockResponseWriter("mock")
 
 	t.Repeat(map[string]func(*rapid.T){
@@ -191,9 +193,9 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *MockEnforcer, sender
 		// silently inert and would leave the failure path unexercised.
 		enforcerFails := accepted && answersHaveIPs(respMsg.Answer) &&
 			rapid.IntRange(0, 6).Draw(t, "enforcerError") == 0
-		me.SetErr(nil)
+		me.SetBeginErr(nil)
 		if enforcerFails {
-			me.SetErr(ErrEnforcer)
+			me.SetBeginErr(ErrEnforcer)
 		}
 
 		switch {
@@ -215,7 +217,7 @@ func exchange(t *rapid.T, logger *zap.Logger, m *model, me *MockEnforcer, sender
 		sender.Prepare(upstream, !mismatchID, !mismatchQName, respMsg, sendErr)
 	} else {
 		// the resolver shouldn't be hit; give it a benign recipe just in case.
-		me.SetErr(nil)
+		me.SetBeginErr(nil)
 		sender.Prepare(upstream, true, true, bogusResp, nil)
 		expected = reqOc
 	}
@@ -302,11 +304,12 @@ func assertAuthority(t *rapid.T, want []soaWant, got []dns.RR) {
 }
 
 func assertTargets(t *rapid.T, m *model, f *filter) {
-	if got := f.allowedTargets.Len(); got != len(m.allowedTargets) {
+	allowedTargets := f.subFilters[0].allowedTargets
+	if got := allowedTargets.Len(); got != len(m.allowedTargets) {
 		t.Fatalf("allowedTargets count: want %d got %d", len(m.allowedTargets), got)
 	}
 	for target := range m.allowedTargets {
-		if !f.allowedTargets.Exists(target) {
+		if !allowedTargets.Exists(target) {
 			t.Fatalf("allowedTargets missing %q", target)
 		}
 	}
