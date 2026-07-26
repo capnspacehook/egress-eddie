@@ -91,8 +91,8 @@ func FuzzHandler(f *testing.F) {
 				AllowedTargets: []string{allowedTarget},
 			},
 		}},
-		sender:   sender,
-		enforcer: me,
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
 	}
 	if err := checkConfig(config); err != nil {
 		f.Fatalf("checking config: %v", err)

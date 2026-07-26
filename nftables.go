@@ -114,6 +114,14 @@ func (s *nftSubEnforcer) Name() string {
 	return s.name
 }
 
+func (s *nftSubEnforcer) IPv4Set() *nftables.Set {
+	return s.setV4
+}
+
+func (s *nftSubEnforcer) IPv6Set() *nftables.Set {
+	return s.setV6
+}
+
 func (e *nftEnforcer) AddSubEnforcer(name string) (SubEnforcer, error) {
 	combinedName := createSetName(e.name, name)
 	setV4, setV6, err := newNFTSets(e.table, combinedName)
@@ -136,12 +144,7 @@ func (e *nftEnforcer) Begin() (EnforcerBatch, error) {
 	return &nftConn{nft: nft, logger: e.logger}, nil
 }
 
-func (c *nftConn) Allow(subEnforcer SubEnforcer, ipsToAllow map[netip.Addr]uint32) error {
-	se, ok := subEnforcer.(*nftSubEnforcer)
-	if !ok {
-		return fmt.Errorf("unexpected type for sub enforcer: %T", subEnforcer)
-	}
-
+func (c *nftConn) Allow(se SubEnforcer, ipsToAllow map[netip.Addr]uint32) error {
 	ipv4Elems := make([]nftables.SetElement, 0, len(ipsToAllow)/2)
 	ipv6Elems := make([]nftables.SetElement, 0, len(ipsToAllow)/2)
 	for ip, ttl := range ipsToAllow {
@@ -164,10 +167,10 @@ func (c *nftConn) Allow(subEnforcer SubEnforcer, ipsToAllow map[netip.Addr]uint3
 		}
 	}
 
-	if err := c.nft.SetAddElements(se.setV4, ipv4Elems); err != nil {
+	if err := c.nft.SetAddElements(se.IPv4Set(), ipv4Elems); err != nil {
 		return fmt.Errorf("creating IPv4 elements: %w", err)
 	}
-	if err := c.nft.SetAddElements(se.setV6, ipv6Elems); err != nil {
+	if err := c.nft.SetAddElements(se.IPv6Set(), ipv6Elems); err != nil {
 		return fmt.Errorf("creating IPv6 elements: %w", err)
 	}
 

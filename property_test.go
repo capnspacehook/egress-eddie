@@ -114,8 +114,8 @@ func testFilterState(t *rapid.T) {
 			AllowedAnswerCIDRs:    allowedCIDRs,
 			DisallowedAnswerCIDRs: disallowedCIDRs,
 		}},
-		sender:   sender,
-		enforcer: me,
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
 	}
 	if err := checkConfig(config); err != nil {
 		t.Fatalf("checking config: %v", err)

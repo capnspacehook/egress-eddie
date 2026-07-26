@@ -14,6 +14,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/capnspacehook/glob"
 	"github.com/capnspacehook/glob/syntax/lexer"
+	"go.uber.org/zap"
 
 	"github.com/capnspacehook/egress-eddie/resolve"
 )
@@ -69,15 +70,17 @@ type Config struct {
 	// enforcerCreator returns an enforcer that can allow IPs for a
 	// limited time; it can be overridden to allow tests to mock
 	// nftables sets.
-	enforcer Enforcer
+	enforcerCreator EnforcerCreator
 }
+
+type EnforcerCreator func(name string, logger *zap.Logger) Enforcer
 
 func (c *Config) SetSender(sender resolve.DNSSender) {
 	c.sender = sender
 }
 
-func (c *Config) SetEnforcer(enforcer Enforcer) {
-	c.enforcer = enforcer
+func (c *Config) SetEnforcer(createEnforcer EnforcerCreator) {
+	c.enforcerCreator = createEnforcer
 }
 
 type FilterOptions struct {

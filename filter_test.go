@@ -170,8 +170,8 @@ func testAnswerHandling(t *rapid.T) {
 			},
 			SubFilters: subOpts,
 		}},
-		sender:   sender,
-		enforcer: me,
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
 	}
 	if err := checkConfig(config); err != nil {
 		t.Fatalf("checking config: %v", err)
@@ -562,8 +562,8 @@ func newFilter(t *testing.T, permissive bool) (*Filter, *MockEnforcer, *MockSend
 				AllowedTargets: []string{allowedTarget},
 			},
 		}},
-		sender:   sender,
-		enforcer: me,
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
 	}
 	is.NoErr(checkConfig(config))
 

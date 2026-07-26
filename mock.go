@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"codeberg.org/miekg/dns"
+	"github.com/google/nftables"
 )
 
 // enable to expand the fuzzing seed corpus
@@ -106,6 +107,14 @@ func (m *MockEnforcer) Clear() {
 
 func (m *MockSubEnforcer) Name() string {
 	return m.name
+}
+
+func (m *MockSubEnforcer) IPv4Set() *nftables.Set {
+	return nil
+}
+
+func (m *MockSubEnforcer) IPv6Set() *nftables.Set {
+	return nil
 }
 
 func (m *MockSubEnforcer) Len() int {

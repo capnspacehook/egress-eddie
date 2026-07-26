@@ -92,6 +92,8 @@ type Enforcer interface {
 
 type SubEnforcer interface {
 	Name() string
+	IPv4Set() *nftables.Set
+	IPv6Set() *nftables.Set
 }
 
 type EnforcerBatch interface {
@@ -147,9 +149,9 @@ func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 		}
 	}
 
-	enforcer := config.enforcer
+	createEnforcer := config.enforcerCreator
 	var table *nftables.Table
-	if enforcer == nil {
+	if createEnforcer == nil {
 		nft, err := nftables.New()
 		if err != nil {
 			return nil, fmt.Errorf("creating nftables connection: %w", err)
@@ -164,11 +166,15 @@ func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 		if err := createPortSet(config, nft, table); err != nil {
 			return nil, err
 		}
+
+		createEnforcer = func(name string, logger *zap.Logger) Enforcer {
+			return newNFTEnforcer(name, table, logger)
+		}
 	}
 
 	filters := make([]*Filter, 0, len(config.Filters))
 	for _, opts := range config.Filters {
-		f, err := createFilter(logger, opts, enforcer, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
+		f, err := createFilter(logger, opts, createEnforcer, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
 		if err != nil {
 			CloseFilters(filters)
 			return nil, err
@@ -214,7 +220,7 @@ func CloseFilters(filters []*Filter) {
 	}
 }
 
-func createFilter(logger *zap.Logger, opts FilterOptions, enforcer Enforcer, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*Filter, error) {
+func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer EnforcerCreator, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*Filter, error) {
 	filterLogger := logger.With(zap.String("filter.name", opts.Name))
 	f := Filter{
 		name:                opts.Name,
@@ -226,17 +232,13 @@ func createFilter(logger *zap.Logger, opts FilterOptions, enforcer Enforcer, tab
 		permissiveMode:      permissiveMode,
 		fullDNSLogging:      fullDNSLogging,
 		logger:              filterLogger,
+		enforcer:            createEnforcer(opts.Name, filterLogger),
 		udpSender:           udpSender,
 		tcpSender:           tcpSender,
 	}
 	if *opts.MaxInFlightRequests > 0 {
 		f.sem = semaphore.NewWeighted(int64(*opts.MaxInFlightRequests))
 	}
-
-	if enforcer == nil {
-		enforcer = newNFTEnforcer(f.name, table, filterLogger)
-	}
-	f.enforcer = enforcer
 
 	var allowedIPv4Prefixes []netip.Prefix
 	var allowedIPv6Prefixes []netip.Prefix
@@ -267,7 +269,7 @@ func createFilter(logger *zap.Logger, opts FilterOptions, enforcer Enforcer, tab
 
 	f.subFilters = make([]subFilter, len(opts.SubFilters))
 	for i, sfOpt := range opts.SubFilters {
-		sf, err := createSubFilter(filterLogger, &sfOpt, enforcer)
+		sf, err := createSubFilter(filterLogger, &sfOpt, f.enforcer)
 		if err != nil {
 			return nil, err
 		}
@@ -604,7 +606,6 @@ type matchInfo struct {
 func addMatch[T comparable](a map[T]matchInfo, v T, mi matchInfo) {
 	if prev, ok := a[v]; ok {
 		mi.res = mi.res.or(prev.res)
-		mi.ttl = max(prev.ttl, mi.ttl)
 	}
 	a[v] = mi
 }
