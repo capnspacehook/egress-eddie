@@ -792,7 +792,7 @@ func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	return nil
 }
 
-func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, err error) {
+func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
 	errGate := f.newErrorGate()
 	ipsToAllow = make(map[netip.Addr]matchInfo)
 	targetsToAllow = make(map[string]matchInfo)
@@ -832,6 +832,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 		if ok {
 			ownerRes = mi.res
 		} else {
+			var err error
 			ownerRes, err = f.validateName(rrType, h.Name, reqRes)
 			if err != nil {
 				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
@@ -993,7 +994,9 @@ func (f *Filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTa
 	// additional allowed domain; we don't need to check if every
 	// subfilter has matched against the domain name already
 	if isTarget && restrictRes != res {
-		res = f.matchName(lowerDomain, restrictRes, res, true)
+		// only check against subfilters who haven't matched the domain
+		// already
+		res = f.matchName(lowerDomain, restrictRes&^res, res, true)
 	}
 
 	return res, nil
@@ -1020,7 +1023,7 @@ func (f *Filter) matchName(name string, restrictRes, res nameMatchRes, target bo
 			}
 		}
 
-		if sf.allowedTargets.Exists(name) {
+		if !target && sf.allowedTargets.Exists(name) {
 			res.set(i)
 		}
 	}
@@ -1053,7 +1056,7 @@ func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAll
 			continue
 		}
 
-		ips := make(map[netip.Addr]uint32, len(ipsToAllow))
+		ips := make(map[netip.Addr]uint32)
 		for ip, mi := range ipsToAllow {
 			if !f.permissiveMode && !mi.res.get(i) {
 				continue
@@ -1080,7 +1083,7 @@ func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAll
 func (f *Filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
 	for i, sf := range f.subFilters {
 		for target, mi := range allowedTargets {
-			if !mi.res.get(i) {
+			if !f.permissiveMode && !mi.res.get(i) {
 				continue
 			}
 
