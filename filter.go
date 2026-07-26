@@ -33,7 +33,7 @@ import (
 const (
 	listPortSetName = "ee-listen-ports"
 
-	matchAllDomains = nameMatchRes(math.MaxUint64)
+	matchAllSubfilters = nameMatchRes(math.MaxUint64)
 )
 
 // this must be kept up to date with the type switches in validateAnswers
@@ -51,7 +51,7 @@ var (
 	globalRequestID atomic.Uint64
 )
 
-type filter struct {
+type Filter struct {
 	name                string
 	maxInFlightRequests uint
 	maxTCPConns         uint
@@ -104,14 +104,14 @@ func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, pe
 	if err != nil {
 		return err
 	}
-	defer StopFilters(filters)
+	defer CloseFilters(filters)
 
 	return startAll(ctx, logger, filters)
 }
 
 // CreateFilters initializes a UDP and TCP filter DNS server for every
 // filter in config; none are started.
-func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLogging bool) ([]*filter, error) {
+func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLogging bool) ([]*Filter, error) {
 	udpSender := config.sender
 	tcpSender := config.sender
 	if config.sender == nil {
@@ -166,11 +166,11 @@ func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 		}
 	}
 
-	filters := make([]*filter, 0, len(config.Filters))
+	filters := make([]*Filter, 0, len(config.Filters))
 	for _, opts := range config.Filters {
 		f, err := createFilter(logger, opts, enforcer, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
 		if err != nil {
-			StopFilters(filters)
+			CloseFilters(filters)
 			return nil, err
 		}
 		filters = append(filters, f)
@@ -179,7 +179,7 @@ func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 	return filters, nil
 }
 
-func startAll(ctx context.Context, logger *zap.Logger, filters []*filter) error {
+func startAll(ctx context.Context, logger *zap.Logger, filters []*Filter) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for _, f := range filters {
 		udpLogger := f.logger.With(zap.String("proto", "udp"))
@@ -198,15 +198,15 @@ func startAll(ctx context.Context, logger *zap.Logger, filters []*filter) error 
 }
 
 // Name returns the name of the filter this server serves.
-func (f *filter) Name() string {
+func (f *Filter) Name() string {
 	return f.name
 }
 
-func (f *filter) Handler() dns.Handler {
+func (f *Filter) Handler() dns.Handler {
 	return f
 }
 
-func StopFilters(filters []*filter) {
+func CloseFilters(filters []*Filter) {
 	for _, f := range filters {
 		for _, sf := range f.subFilters {
 			sf.close()
@@ -214,9 +214,9 @@ func StopFilters(filters []*filter) {
 	}
 }
 
-func createFilter(logger *zap.Logger, opts FilterOptions, enforcer Enforcer, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*filter, error) {
+func createFilter(logger *zap.Logger, opts FilterOptions, enforcer Enforcer, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*Filter, error) {
 	filterLogger := logger.With(zap.String("filter.name", opts.Name))
-	f := filter{
+	f := Filter{
 		name:                opts.Name,
 		maxInFlightRequests: *opts.MaxInFlightRequests,
 		maxTCPConns:         *opts.MaxTCPConnections,
@@ -307,7 +307,7 @@ func (sf *subFilter) close() {
 	sf.allowedTargets.Stop()
 }
 
-func (f *filter) newServer(listenPort uint16, network string, maxTCPConns uint) (*dns.Server, error) {
+func (f *Filter) newServer(listenPort uint16, network string, maxTCPConns uint) (*dns.Server, error) {
 	srv := dns.NewServer()
 	srv.Addr = ":" + strconv.FormatUint(uint64(listenPort), 10)
 	srv.Net = network
@@ -406,26 +406,26 @@ func createPortSet(config *Config, nft *nftables.Conn, table *nftables.Table) er
 	return nil
 }
 
-func (f *filter) handleInvalidMsg(req *dns.Msg, err error) {
+func (f *Filter) handleInvalidMsg(req *dns.Msg, err error) {
 	f.logger.Warn("invalid DNS message", zap.Error(err))
 }
 
-func (f *filter) handleMsgAccept(m *dns.Msg) dns.MsgAcceptAction {
+func (f *Filter) handleMsgAccept(m *dns.Msg) dns.MsgAcceptAction {
 	return dns.MsgAccept
 }
 
-func (f *filter) newErrorGate() *errorGate {
+func (f *Filter) newErrorGate() *errorGate {
 	return &errorGate{permissive: f.permissiveMode}
 }
 
-func (f *filter) finalError(errGate *errorGate) error {
+func (f *Filter) finalError(errGate *errorGate) error {
 	if f.permissiveMode && !errGate.empty() {
 		return disallowedError(errGate)
 	}
 	return nil
 }
 
-func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
+func (f *Filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
 	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
 	if err != nil {
 		err := fmt.Errorf("converting remote address: %w", err)
@@ -438,7 +438,7 @@ func (f *filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Ms
 	f.handleRequest(ctx, logger, w, req)
 }
 
-func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) {
+func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) {
 	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
 
 	isUDP := dnsutil.Network(w) == "udp"
@@ -507,7 +507,7 @@ func (f *filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	logger.Debug("handled request")
 }
 
-func (f *filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, err error) {
+func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, err error) {
 	if f.sem != nil {
 		if !f.sem.TryAcquire(1) {
 			return nil, serveFailError(types.ErrLimitReached)
@@ -609,7 +609,7 @@ func addMatch[T comparable](a map[T]matchInfo, v T, mi matchInfo) {
 	a[v] = mi
 }
 
-func (f *filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchRes, error) {
+func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchRes, error) {
 	if len(dnsMsg.Question) == 0 {
 		return types.RequestInfo{}, 0, fmt.Errorf("%w: no questions in request", errMalformed)
 	} else if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
@@ -650,7 +650,7 @@ func (f *filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 
-	res, err := f.validateName(ri.Type, ri.Name, matchAllDomains)
+	res, err := f.validateName(ri.Type, ri.Name, matchAllSubfilters)
 	if err != nil {
 		if errGate.stop(fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)) {
 			return ri, 0, errGate
@@ -718,7 +718,7 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	return nil
 }
 
-func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes, udpUpstream bool) (map[netip.Addr]matchInfo, map[string]matchInfo, error) {
+func (f *Filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes, udpUpstream bool) (map[netip.Addr]matchInfo, map[string]matchInfo, error) {
 	errGate := f.newErrorGate()
 
 	// validate the response and compare it to the request
@@ -747,7 +747,7 @@ func (f *filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, reqR
 	return ipsToAllow, targetsToAllow, errGate.result()
 }
 
-func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) error {
+func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) error {
 	if len(resp.Question) == 0 {
 		return fmt.Errorf("%w: no questions in response", errMalformed)
 	}
@@ -791,7 +791,7 @@ func (f *filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	return nil
 }
 
-func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, err error) {
+func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, err error) {
 	errGate := f.newErrorGate()
 	ipsToAllow = make(map[netip.Addr]matchInfo)
 	targetsToAllow = make(map[string]matchInfo)
@@ -920,7 +920,7 @@ func (f *filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 	return ipsToAllow, targetsToAllow, errGate.result()
 }
 
-func (f *filter) validateName(qtype uint16, name string, restrictRes nameMatchRes) (nameMatchRes, error) {
+func (f *Filter) validateName(qtype uint16, name string, restrictRes nameMatchRes) (nameMatchRes, error) {
 	// strip prefix labels from appropriate question types, ex a domain
 	// for a SRV record might begin with '_https._tcp'
 	var strippedName string
@@ -961,13 +961,13 @@ func (f *filter) validateName(qtype uint16, name string, restrictRes nameMatchRe
 
 // domainAllowed checks if a domain name from a question or an owner
 // name from an answer is allowed by the filter.
-func (f *filter) domainAllowed(domain string, restrictRes nameMatchRes) (nameMatchRes, error) {
+func (f *Filter) domainAllowed(domain string, restrictRes nameMatchRes) (nameMatchRes, error) {
 	return f.domainNameAllowed(domain, restrictRes, false)
 }
 
 // targetAllowed checks if a domain name from specific answer RRs that
 // specify targets is allowed by the filter.
-func (f *filter) targetAllowed(target string, restrictRes nameMatchRes) (nameMatchRes, error) {
+func (f *Filter) targetAllowed(target string, restrictRes nameMatchRes) (nameMatchRes, error) {
 	// allow root labels, they're used in HTTPS and other RRs and are
 	// harmless to allow
 	if target == "." {
@@ -977,7 +977,7 @@ func (f *filter) targetAllowed(target string, restrictRes nameMatchRes) (nameMat
 	return f.domainNameAllowed(target, restrictRes, true)
 }
 
-func (f *filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTarget bool) (nameMatchRes, error) {
+func (f *Filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTarget bool) (nameMatchRes, error) {
 	err := ValidDomainName(domain)
 	if err != nil {
 		return 0, err
@@ -998,7 +998,7 @@ func (f *filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTa
 	return res, nil
 }
 
-func (f *filter) matchName(name string, restrictRes, res nameMatchRes, target bool) nameMatchRes {
+func (f *Filter) matchName(name string, restrictRes, res nameMatchRes, target bool) nameMatchRes {
 	for i, sf := range f.subFilters {
 		if !restrictRes.get(i) {
 			continue
@@ -1027,14 +1027,14 @@ func (f *filter) matchName(name string, restrictRes, res nameMatchRes, target bo
 	return res
 }
 
-func (f *filter) clampTTL(secs uint32) uint32 {
+func (f *Filter) clampTTL(secs uint32) uint32 {
 	return min(max(secs, f.minTTLSecs), f.maxTTLSecs)
 }
 
 // handleAnswers allows IPs and domains in answers of a DNS response;
 // this should not be called until the DNS response is fully validated.
 // TODO: add matched domains in comments
-func (f *filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, reqRes nameMatchRes) error {
+func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, reqRes nameMatchRes) error {
 	if len(ipsToAllow) == 0 {
 		f.addAllowedTargets(targetsToAllow)
 		return nil
@@ -1076,7 +1076,7 @@ func (f *filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAll
 	return nil
 }
 
-func (f *filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
+func (f *Filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
 	for i, sf := range f.subFilters {
 		for target, mi := range allowedTargets {
 			if !mi.res.get(i) {
@@ -1088,7 +1088,7 @@ func (f *filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
 	}
 }
 
-func (f *filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) error {
+func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) error {
 	f.stripResponse(reqInfo, resp)
 
 	if isUDP {
@@ -1115,7 +1115,7 @@ func (f *filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, 
 	return nil
 }
 
-func (f *filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
+func (f *Filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 	// strip additional records, they aren't required and could be used
 	// as a covert channel
 	resp.Extra = resp.Extra[:0]

@@ -54,7 +54,7 @@ func testDomainAllowed(t *rapid.T) {
 		t.Fatal(err)
 	}
 
-	f := &filter{
+	f := &Filter{
 		subFilters: []subFilter{{
 			opts: &SubFilterOptions{
 				allowedDomainMatchers: []glob.Glob{matcher, subMatcher},
@@ -111,10 +111,10 @@ func testDomainAllowed(t *rapid.T) {
 	}
 }
 
-func domainAllowed(t *rapid.T, f *filter, domain string) bool {
+func domainAllowed(t *rapid.T, f *Filter, domain string) bool {
 	t.Helper()
 
-	ok, err := f.domainAllowed(domain, matchAllDomains)
+	ok, err := f.domainAllowed(domain, matchAllSubfilters)
 	if err != nil {
 		t.Log(err)
 	}
@@ -182,7 +182,7 @@ func testAnswerHandling(t *rapid.T) {
 	if err != nil {
 		t.Fatalf("creating filters: %v", err)
 	}
-	t.Cleanup(func() { StopFilters(filters) })
+	t.Cleanup(func() { CloseFilters(filters) })
 	f := filters[0]
 
 	var req *dns.Msg
@@ -542,7 +542,7 @@ func TestPermissiveMode(t *testing.T) {
 // newFilter builds a filter in permissive or enforcing mode that rejects with
 // REFUSED, along with the enforcer and upstream sender it was wired to and an
 // observer holding everything it logs.
-func newFilter(t *testing.T, permissive bool) (*filter, *MockEnforcer, *MockSender, *observer.ObservedLogs) {
+func newFilter(t *testing.T, permissive bool) (*Filter, *MockEnforcer, *MockSender, *observer.ObservedLogs) {
 	t.Helper()
 
 	is := is.New(t)
@@ -570,7 +570,7 @@ func newFilter(t *testing.T, permissive bool) (*filter, *MockEnforcer, *MockSend
 	core, logs := observer.New(zap.InfoLevel)
 	filters, err := CreateFilters(zap.New(core), config, permissive, false)
 	is.NoErr(err)
-	t.Cleanup(func() { StopFilters(filters) })
+	t.Cleanup(func() { CloseFilters(filters) })
 
 	return filters[0], me, sender, logs
 }

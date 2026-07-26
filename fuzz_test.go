@@ -102,7 +102,7 @@ func FuzzHandler(f *testing.F) {
 	if err != nil {
 		f.Fatalf("creating servers: %v", err)
 	}
-	f.Cleanup(func() { StopFilters(filters) })
+	f.Cleanup(func() { CloseFilters(filters) })
 
 	filter := filters[0]
 	w := NewMockResponseWriter("mock")

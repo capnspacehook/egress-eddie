@@ -127,7 +127,7 @@ func testFilterState(t *rapid.T) {
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
-	t.Cleanup(func() { StopFilters(filters) })
+	t.Cleanup(func() { CloseFilters(filters) })
 
 	f := filters[0]
 	m := newModel(f.addrChecker, f.minTTLSecs, f.maxTTLSecs)
@@ -145,7 +145,7 @@ func testFilterState(t *rapid.T) {
 // the mock upstream return a generated response, and asserts the response
 // rcode, whether the resolver was hit, and the enforcer / allowedTargets state
 // all match the model.
-func exchange(t *rapid.T, logger *zap.Logger, m *model, me *MockEnforcer, sender *MockSender, w *MockResponseWriter, f *filter, action disallowedAction) {
+func exchange(t *rapid.T, logger *zap.Logger, m *model, me *MockEnforcer, sender *MockSender, w *MockResponseWriter, f *Filter, action disallowedAction) {
 	network := "udp"
 	if rapid.Bool().Draw(t, "tcpClient") {
 		network = "tcp"
@@ -303,7 +303,7 @@ func assertAuthority(t *rapid.T, want []soaWant, got []dns.RR) {
 	}
 }
 
-func assertTargets(t *rapid.T, m *model, f *filter) {
+func assertTargets(t *rapid.T, m *model, f *Filter) {
 	allowedTargets := f.subFilters[0].allowedTargets
 	if got := allowedTargets.Len(); got != len(m.allowedTargets) {
 		t.Fatalf("allowedTargets count: want %d got %d", len(m.allowedTargets), got)
