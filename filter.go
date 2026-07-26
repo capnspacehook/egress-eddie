@@ -174,7 +174,7 @@ func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 
 	filters := make([]*Filter, 0, len(config.Filters))
 	for _, opts := range config.Filters {
-		f, err := createFilter(logger, opts, createEnforcer, table, permissiveMode, fullDNSLogging, udpSender, tcpSender)
+		f, err := createFilter(logger, opts, createEnforcer, permissiveMode, fullDNSLogging, udpSender, tcpSender)
 		if err != nil {
 			CloseFilters(filters)
 			return nil, err
@@ -220,7 +220,7 @@ func CloseFilters(filters []*Filter) {
 	}
 }
 
-func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer EnforcerCreator, table *nftables.Table, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*Filter, error) {
+func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer EnforcerCreator, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*Filter, error) {
 	filterLogger := logger.With(zap.String("filter.name", opts.Name))
 	f := Filter{
 		name:                opts.Name,
@@ -1083,7 +1083,11 @@ func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAll
 func (f *Filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
 	for i, sf := range f.subFilters {
 		for target, mi := range allowedTargets {
-			if !f.permissiveMode && !mi.res.get(i) {
+			// don't handle targets in permissive mode any differently,
+			// IPs are always allowed because they affect traffic
+			// enforcement but all domains are allowed in permissive
+			/// mode anyway
+			if !mi.res.get(i) {
 				continue
 			}
 

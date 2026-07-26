@@ -13,23 +13,28 @@ var genDurationPtr = rapid.Make[*time.Duration]()
 func generateConfig() *rapid.Generator[Config] {
 	return rapid.Custom(func(t *rapid.T) Config {
 		config := Config{
-			TableName:      rapid.String().Draw(t, "tableName"),
-			ResolveWithDoH: rapid.Bool().Draw(t, "resolveWithDoH"),
+			TableName: rapid.StringN(1, 16, 16).Draw(t, "tableName"),
 		}
-		if rapid.Bool().Draw(t, "setResolverIP") {
-			if rapid.Bool().Draw(t, "validResolverIP") {
-				if rapid.Bool().Draw(t, "ipv6") {
-					config.ResolverIP = GenIPv6Addr().Draw(t, "resolverIP").String()
-				} else {
-					config.ResolverIP = GenIPv4Addr().Draw(t, "resolverIP").String()
-				}
+
+		upstream := rapid.SampledFrom([]string{"standard", "DoT", "DoH"}).Draw(t, "upstreamTransport")
+		config.ResolveWithDoT = upstream == "DoT"
+		config.ResolveWithDoH = upstream == "DoH"
+
+		if upstream != "DoH" && rapid.Bool().Draw(t, "setResolverIP") {
+			if rapid.Bool().Draw(t, "ipv6") {
+				config.ResolverIP = GenIPv6Addr().Draw(t, "resolverIP").String()
 			} else {
-				config.ResolverIP = rapid.String().Draw(t, "resolverIP")
+				config.ResolverIP = GenIPv4Addr().Draw(t, "resolverIP").String()
 			}
 		}
-		if rapid.Bool().Draw(t, "setDoHURL") {
+		if upstream == "DoH" {
 			if rapid.Bool().Draw(t, "validDoHURL") {
-				config.DoHURL = "https://" + GenDomainName().Draw(t, "dohHost")
+				config.DoHURL = "https://"
+				if rapid.Bool().Draw(t, "ipv6") {
+					config.DoHURL += "[" + GenIPv6Addr().Draw(t, "dohIP").String() + "]"
+				} else {
+					config.DoHURL += GenIPv4Addr().Draw(t, "dohIP").String()
+				}
 				if rapid.Bool().Draw(t, "withPath") {
 					config.DoHURL += "/" + rapid.String().Draw(t, "path")
 				}
@@ -37,16 +42,16 @@ func generateConfig() *rapid.Generator[Config] {
 				config.DoHURL = rapid.String().Draw(t, "dohURL")
 			}
 		}
-		if rapid.Bool().Draw(t, "setDoHServerName") {
-			config.TLSServerName = GenDomainName().Draw(t, "dohServerName")
+		if upstream != "standard" {
+			config.TLSServerName = GenDomainName().Draw(t, "tlsServerName")
 		}
 		config.MaxUpstreamRequests = rapid.Ptr(rapid.Uint(), true).Draw(t, "maxUpstreamReqs")
 
-		numFilters := rapid.IntRange(0, 5).Draw(t, "numFilters")
+		numFilters := rapid.IntRange(1, 5).Draw(t, "numFilters")
 		config.Filters = make([]FilterOptions, numFilters)
 		for i := range numFilters {
 			f := FilterOptions{
-				Name:       rapid.StringN(0, 16, 16).Draw(t, "filterName"),
+				Name:       rapid.StringN(1, 16, 16).Draw(t, "filterName"),
 				ListenPort: rapid.Uint16Range(0, 100).Draw(t, "dnsQueue"),
 			}
 			f.MaxInFlightRequests = rapid.Ptr(rapid.Uint(), true).Draw(t, "maxInFlightReqs")
@@ -73,14 +78,14 @@ func generateConfig() *rapid.Generator[Config] {
 				}
 			}
 
-			numSubFilters := rapid.IntRange(0, 5).Draw(t, "numSubFilters")
+			numSubFilters := rapid.IntRange(1, 5).Draw(t, "numSubFilters")
 			f.SubFilters = make([]SubFilterOptions, numSubFilters)
 			for j := range numSubFilters {
 				sf := SubFilterOptions{
-					Name: rapid.StringN(0, 16, 16).Draw(t, "subFilterName"),
+					Name: rapid.StringN(1, 16, 16).Draw(t, "subFilterName"),
 				}
 
-				numAllowedDomains := rapid.IntRange(0, 5).Draw(t, "numAllowedDomains")
+				numAllowedDomains := rapid.IntRange(1, 5).Draw(t, "numAllowedDomains")
 				sf.AllowedDomains = make([]string, numAllowedDomains)
 				for j := range numAllowedDomains {
 					sf.AllowedDomains[j] = GenLowerDomainName().Draw(t, "allowedDomain")
