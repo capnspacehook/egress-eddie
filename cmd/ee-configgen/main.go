@@ -111,7 +111,7 @@ type logAnswer struct {
 // candidate is a domain name that a filter would need to allow, along with why
 // we think so.
 type candidate struct {
-	name   string // normalized: lowercased, no trailing dot, prefix labels stripped per RR type
+	name   string // normalized: lowercased, no trailing dot
 	target bool   // true => belongs in allowedTargets, false => allowedDomains
 	count  int    // number of log entries that hit this candidate (not reasons)
 	// sources counts, per client IP, how many log entries from that client hit
@@ -201,7 +201,7 @@ Flags:
 		}
 	}
 
-	proposed, newFilters, provenance := buildConfig(existing, findings)
+	proposed, newFilters, ambiguousFilters, provenance := buildConfig(existing, findings)
 
 	// Encode the config body, then annotate each allowedTargets element with the
 	// parent domain(s) it came from; the TOML encoder emits arrays inline and
@@ -216,7 +216,7 @@ Flags:
 	}
 
 	var buf bytes.Buffer
-	writeHeader(&buf, *confPath, stats, newFilters)
+	writeHeader(&buf, *confPath, stats, newFilters, ambiguousFilters)
 	buf.WriteString(prettifyArrays(body.String(), provenance))
 
 	if *outPath == "-" {
@@ -297,10 +297,9 @@ func parseLogs(r io.Reader) (map[string]*filterFindings, logStats, error) {
 // reasons on the same entry resolve to the same candidate or note, it is only
 // counted as a single hit (and a single hit from the entry's source IP).
 func (ff *filterFindings) ingest(e *logEntry) {
-	var qname, qtype string
+	var qname string
 	if len(e.Questions) > 0 {
 		qname = e.Questions[0].Name
-		qtype = e.Questions[0].Type
 	}
 	src := e.srcIP()
 
@@ -320,7 +319,7 @@ func (ff *filterFindings) ingest(e *logEntry) {
 	blocked := slices.ContainsFunc(reasons, blocksQuestionDomain)
 
 	for _, reason := range reasons {
-		ff.ingestReason(reason, qname, qtype, src, seen, blocked)
+		ff.ingestReason(reason, qname, src, seen, blocked)
 	}
 }
 
@@ -364,13 +363,11 @@ func blocksQuestionDomain(reason string) bool {
 	return false
 }
 
-// ingestReason turns one rejection reason into a candidate or a note. qtype is
-// the question's RR type (as Egress Eddie logged it), used to strip a name's
-// prefix labels only when Egress Eddie would have. seen is the per-entry dedup
-// set (see ingest). blocked reports whether a sibling reason on the same entry
-// refused the question itself, in which case the question's domain is dropped
-// rather than proposed (see blocksQuestionDomain).
-func (ff *filterFindings) ingestReason(reason, qname, qtype, src string, seen map[string]struct{}, blocked bool) {
+// ingestReason turns one rejection reason into a candidate or a note. seen is
+// the per-entry dedup set (see ingest). blocked reports whether a sibling
+// reason on the same entry refused the question itself, in which case the
+// question's domain is dropped rather than proposed (see blocksQuestionDomain).
+func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[string]struct{}, blocked bool) {
 	quoted := firstQuoted(reason)
 
 	kind := classifyReason(reason)
@@ -382,18 +379,13 @@ func (ff *filterFindings) ingestReason(reason, qname, qtype, src string, seen ma
 	}
 
 	switch kind {
-	case reasonQuestionDomain:
-		// The rejected name is the question; strip it the way Egress Eddie
-		// strips a name of this question type before matching it.
-		ff.addCandidate(cmp.Or(quoted, qname), false, "", qtype, "", reason, src, seen)
-	case reasonOwnerDomain:
-		// An answer's owner name; strip it the way Egress Eddie strips a name
-		// of that answer's RR type, which the reason names.
-		ff.addCandidate(cmp.Or(quoted, qname), false, "", answerRRType(reason), "", reason, src, seen)
+	case reasonQuestionDomain, reasonOwnerDomain:
+		// The rejected name is the question, or an answer's owner name; either
+		// way it belongs in allowedDomains.
+		ff.addCandidate(cmp.Or(quoted, qname), false, "", reason, src, seen)
 	case reasonTarget:
-		// A target is matched verbatim by Egress Eddie (never prefix-stripped);
-		// the question domain is the parent it was resolved under.
-		ff.addCandidate(quoted, true, qname, "", qtype, reason, src, seen)
+		// The question domain is the parent the target was resolved under.
+		ff.addCandidate(quoted, true, qname, reason, src, seen)
 	default:
 		// Not fixable by allowing a domain name (IP/CIDR denial, unsupported
 		// query type, malformed name, oversized message, etc.). Record it so
@@ -402,17 +394,15 @@ func (ff *filterFindings) ingestReason(reason, qname, qtype, src string, seen ma
 		if ctx == "" {
 			ctx = "<no question>"
 		}
-		ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx, qtype)), reason, src, seen)
+		ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx)), reason, src, seen)
 	}
 }
 
 // addCandidate records a domain/target candidate. parent, if non-empty, is the
-// question domain a target was seen under. nameType and parentType are the RR
-// types rawName and parent were seen as, controlling prefix-label stripping (see
-// normalizeDomain). src is the client IP (may be ""), and seen dedupes within a
-// single log entry.
-func (ff *filterFindings) addCandidate(rawName string, target bool, parent, nameType, parentType, reason, src string, seen map[string]struct{}) {
-	name, ok := normalizeDomain(rawName, nameType)
+// question domain a target was seen under. src is the client IP (may be ""),
+// and seen dedupes within a single log entry.
+func (ff *filterFindings) addCandidate(rawName string, target bool, parent, reason, src string, seen map[string]struct{}) {
+	name, ok := normalizeDomain(rawName)
 	if !ok {
 		// A name we can't turn into a valid config entry; surface it as a note
 		// rather than silently dropping it.
@@ -435,7 +425,7 @@ func (ff *filterFindings) addCandidate(rawName string, target bool, parent, name
 	// Record target provenance regardless of dedup; it's a set, so repeats are
 	// harmless and we want every parent a target appeared under.
 	if target {
-		if p, ok := normalizeDomain(parent, parentType); ok {
+		if p, ok := normalizeDomain(parent); ok {
 			c.parents[p] = struct{}{}
 		}
 	}
@@ -492,7 +482,7 @@ func classifyReason(reason string) reasonKind {
 	switch {
 	case strings.Contains(prefix, "target"):
 		// "target domain name %q in answer is not allowed"
-		// "validating target %q in answer ..."
+		// "validating target domain name %q in answer ..."
 		return reasonTarget
 	case strings.Contains(prefix, "owner domain name"):
 		// "owner domain name %q in answer of RR type %s is not allowed"
@@ -523,21 +513,13 @@ func firstQuoted(s string) string {
 }
 
 // normalizeDomain turns a rejected name from a log into the domain a config
-// entry would need to hold to match it again. rrType is the RR type the name was
-// seen as (lowercased, the way Egress Eddie logs it), or "" for a name Egress
-// Eddie matches verbatim (an answer target). When Egress Eddie would have
-// stripped the name's leading underscore-prefixed service/protocol labels before
-// matching it (see stripsPrefixLabels), we strip them too; otherwise the name is
-// kept as-is, because a stripped entry would not match the traffic Egress Eddie
-// actually blocked. It then lowercases, drops the trailing dot and validates the
-// result, reusing Egress Eddie's own StripPrefixLabels, PrepareDomainName and
-// ValidDomainName so the normalization matches what the filter does.
-func normalizeDomain(name, rrType string) (string, bool) {
-	name = strings.TrimSpace(name)
-	if stripsPrefixLabels(rrType) {
-		name, _ = egresseddie.StripPrefixLabels(name)
-	}
-	name = egresseddie.PrepareDomainName(name)
+// entry would need to hold to match it again. Egress Eddie matches every name
+// verbatim -- leading underscore-prefixed service/protocol labels included --
+// so this only lowercases, drops the trailing dot and validates the result,
+// reusing Egress Eddie's own PrepareDomainName and ValidDomainName so the
+// normalization matches what the filter does.
+func normalizeDomain(name string) (string, bool) {
+	name = egresseddie.PrepareDomainName(strings.TrimSpace(name))
 	if name == "" {
 		return "", false
 	}
@@ -548,43 +530,10 @@ func normalizeDomain(name, rrType string) (string, bool) {
 	return name, true
 }
 
-// stripsPrefixLabels reports whether Egress Eddie strips leading
-// underscore-prefixed service/protocol labels (e.g. "_sip._tcp") from a name of
-// the given RR type before matching it. It mirrors filter.go's validateName,
-// which strips only for SRV, HTTPS and SVCB; a name of any other type is matched
-// verbatim, so e.g. "_bogus.example.com" queried as A is blocked as-is and can't
-// be unblocked by allowing the bare parent.
-func stripsPrefixLabels(rrType string) bool {
-	switch rrType {
-	case "srv", "https", "svcb":
-		return true
-	default:
-		return false
-	}
-}
-
-// answerRRType returns the RR type Egress Eddie names in an answer-related
-// rejection reason ("... in answer of RR type <type> ..."), or "" if the reason
-// carries none. It lets an owner name be stripped the same way validateName
-// strips it, which depends on the answer's RR type rather than the question's.
-func answerRRType(reason string) string {
-	const marker = "of RR type "
-	_, after, ok := strings.Cut(reason, marker)
-	if !ok {
-		return ""
-	}
-	rest := after
-	if end := strings.IndexAny(rest, " :"); end >= 0 {
-		return rest[:end]
-	}
-	return rest
-}
-
 // prepareName returns a normalized form of name (see normalizeDomain) for
-// display, falling back to def if it can't be normalized. rrType is the RR type
-// name was seen as.
-func prepareName(name, def, rrType string) string {
-	if n, ok := normalizeDomain(name, rrType); ok {
+// display, falling back to def if it can't be normalized.
+func prepareName(name, def string) string {
+	if n, ok := normalizeDomain(name); ok {
 		return n
 	}
 	return def
@@ -592,19 +541,24 @@ func prepareName(name, def, rrType string) string {
 
 // buildConfig merges log findings into the existing config, returning the
 // proposed config, the names of filters that were newly created (which need a
-// listenPort filled in), and the provenance of every allowed target that was
-// added (filter name -> target name -> sorted parent domains). The provenance
-// is used to annotate each allowedTargets element with a comment.
-func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindings) (*egresseddie.Config, []string, map[string]map[string][]string) {
+// listenPort filled in), the names of filters whose findings couldn't be
+// attributed to one of their subfilters (see proposalSubFilter), and the
+// provenance of every allowed target that was added (filter name -> target name
+// -> sorted parent domains). The provenance is used to annotate each
+// allowedTargets element with a comment.
+func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindings) (*egresseddie.Config, []string, []string, map[string]map[string][]string) {
 	out := *existing // copy globals
 	out.Filters = slices.Clone(existing.Filters)
 
 	byName := make(map[string]int, len(out.Filters))
 	for i := range out.Filters {
+		// clone the subfilters too so proposals aren't written through to
+		// existing's filters
+		out.Filters[i].SubFilters = slices.Clone(out.Filters[i].SubFilters)
 		byName[out.Filters[i].Name] = i
 	}
 
-	var newFilters []string
+	var newFilters, ambiguousFilters []string
 	provenance := make(map[string]map[string][]string)
 
 	// Process filters in a stable order: existing first (config order), then
@@ -628,12 +582,49 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 
 		f := &out.Filters[idx]
 		domains, targets := ff.resolve(f)
-		f.AllowedDomains = mergeSorted(f.AllowedDomains, domains)
-		f.AllowedTargets = mergeSorted(f.AllowedTargets, targets)
+		sf := proposalSubFilter(f)
+		if sf == nil {
+			if len(domains) > 0 || len(targets) > 0 {
+				ambiguousFilters = append(ambiguousFilters, ff.name)
+			}
+			continue
+		}
+		sf.AllowedDomains = mergeSorted(sf.AllowedDomains, domains)
+		sf.AllowedTargets = mergeSorted(sf.AllowedTargets, targets)
 		ff.recordProvenance(provenance, targets)
 	}
 
-	return &out, newFilters, provenance
+	return &out, newFilters, ambiguousFilters, provenance
+}
+
+// subFilterOpts returns every subfilter a filter's allowed names live in. A
+// filter that specifies none holds them in its own options, which Egress Eddie
+// treats as a single implicit subfilter (see checkConfig).
+func subFilterOpts(f *egresseddie.FilterOptions) []*egresseddie.SubFilterOptions {
+	if len(f.SubFilters) == 0 {
+		return []*egresseddie.SubFilterOptions{&f.SubFilterOptions}
+	}
+
+	opts := make([]*egresseddie.SubFilterOptions, len(f.SubFilters))
+	for i := range f.SubFilters {
+		opts[i] = &f.SubFilters[i]
+	}
+	return opts
+}
+
+// proposalSubFilter returns the subfilter proposed names should be added to, or
+// nil if there is more than one to choose from: Egress Eddie stamps only the
+// filter that rejected the traffic on its logs, so which of its subfilters
+// ought to allow a name is a decision only the operator can make.
+func proposalSubFilter(f *egresseddie.FilterOptions) *egresseddie.SubFilterOptions {
+	switch len(f.SubFilters) {
+	case 0:
+		return &f.SubFilterOptions
+	case 1:
+		return &f.SubFilters[0]
+	default:
+		return nil
+	}
 }
 
 // recordProvenance records, for each newly added target of this filter, the
@@ -657,16 +648,22 @@ func (ff *filterFindings) recordProvenance(prov map[string]map[string][]string, 
 
 // resolve turns a filter's candidates into the new domain and target names that
 // should be added, skipping anything already permitted by f's existing
-// patterns. The returned slices are sorted and de-duplicated.
+// patterns. A name is allowed if any of f's subfilters allows it, so all of
+// them are consulted. The returned slices are sorted and de-duplicated.
 func (ff *filterFindings) resolve(f *egresseddie.FilterOptions) (domains, targets []string) {
-	// If the filter already allows every domain, no domain/target entry can
-	// change anything; only notes (IP denials etc.) remain relevant.
-	if f.AllowAllDomains {
-		return nil, nil
+	var allowedDomains, allowedTargets []string
+	for _, sf := range subFilterOpts(f) {
+		// If a subfilter already allows every domain, no domain/target entry
+		// can change anything; only notes (IP denials etc.) remain relevant.
+		if sf.AllowAllDomains {
+			return nil, nil
+		}
+		allowedDomains = append(allowedDomains, sf.AllowedDomains...)
+		allowedTargets = append(allowedTargets, sf.AllowedTargets...)
 	}
 
-	domainMatchers := compileMatchers(f.AllowedDomains)
-	targetMatchers := compileMatchers(f.AllowedTargets)
+	domainMatchers := compileMatchers(allowedDomains)
+	targetMatchers := compileMatchers(allowedTargets)
 
 	matchedByDomain := func(name string) bool {
 		for _, m := range domainMatchers {
@@ -782,7 +779,7 @@ func mergeSorted(existing, additions []string) []string {
 
 // --- output ------------------------------------------------------------------
 
-func writeHeader(w io.Writer, confPath string, stats logStats, newFilters []string) {
+func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambiguousFilters []string) {
 	fmt.Fprintln(w, "# Proposed Egress Eddie config generated by ee-configgen.")
 	fmt.Fprintf(w, "# Derived from %d rejected log entries across %d filter(s).\n", stats.rejected, stats.filtersSeen)
 	if confPath != "" {
@@ -795,9 +792,18 @@ func writeHeader(w io.Writer, confPath string, stats logStats, newFilters []stri
 	if len(newFilters) > 0 {
 		fmt.Fprintln(w, "#")
 		fmt.Fprintln(w, "# The following filters appeared only in the logs and were created new.")
-		fmt.Fprintln(w, "# Their listenPort is set to 0, which is INVALID; set each to the nfqueue")
-		fmt.Fprintln(w, "# listen port you steer that filter's traffic to before use:")
+		fmt.Fprintln(w, "# Their listenPort is set to 0, which is INVALID; set each to the port")
+		fmt.Fprintln(w, "# that filter listens for DNS requests on before use:")
 		for _, name := range newFilters {
+			fmt.Fprintf(w, "#   - %q\n", name)
+		}
+	}
+	if len(ambiguousFilters) > 0 {
+		fmt.Fprintln(w, "#")
+		fmt.Fprintln(w, "# The following filters have several subfilters, and the logs only name")
+		fmt.Fprintln(w, "# the filter that rejected traffic, so nothing was proposed for them. See")
+		fmt.Fprintln(w, "# the summary and add the names to the subfilter that should allow them:")
+		for _, name := range ambiguousFilters {
 			fmt.Fprintf(w, "#   - %q\n", name)
 		}
 	}
@@ -821,12 +827,20 @@ func prettifyArrays(tomlText string, provenance map[string]map[string][]string) 
 	lines := strings.Split(tomlText, "\n")
 	out := make([]string, 0, len(lines))
 	curFilter := ""
+	inFilter := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 
-		if rest, ok := strings.CutPrefix(trimmed, "name = "); ok {
-			if name, err := strconv.Unquote(rest); err == nil {
-				curFilter = name
+		// only a filter's own table names it; the subfilter tables nested
+		// under it have names of their own that must not be mistaken for it
+		if strings.HasPrefix(trimmed, "[") {
+			inFilter = trimmed == "[[filters]]"
+		}
+		if inFilter {
+			if rest, ok := strings.CutPrefix(trimmed, "name = "); ok {
+				if name, err := strconv.Unquote(rest); err == nil {
+					curFilter = name
+				}
 			}
 		}
 

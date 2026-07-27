@@ -122,7 +122,7 @@ func testProposedConfig(t *rapid.T) {
 	// ee-configgen builds on the config Egress Eddie was running with, or on
 	// nothing at all when an operator is bootstrapping one.
 	existing := s.toolConfig(t)
-	proposed, newFilters, provenance := buildConfig(existing, findings)
+	proposed, newFilters, _, provenance := buildConfig(existing, findings)
 	s.assertCanary(t, proposed)
 	s.assertAllowAllUntouched(t, proposed)
 
@@ -160,7 +160,7 @@ func testProposedConfig(t *rapid.T) {
 	}
 
 	wantConfig := decodeConfig(t, confBytes)
-	again, againNew, _ := buildConfig(wantConfig, replayFindings)
+	again, againNew, _, _ := buildConfig(wantConfig, replayFindings)
 	if len(againNew) != 0 {
 		t.Fatalf("second pass created filters %v:\n%s", againNew, replayLogs)
 	}
@@ -264,7 +264,9 @@ func GenFilterOptions(i int, bootstrap bool) *rapid.Generator[egresseddie.Filter
 			// The action only decides what a blocked client is told, which
 			// the replay reads as "not allowed" either way.
 			DisallowedAction: rapid.SampledFrom([]string{"drop", "refusedRcode", "nxdomainRcode"}).Draw(t, "action"),
-			AllowedDomains:   []string{"unqueried.test"},
+			SubFilterOptions: egresseddie.SubFilterOptions{
+				AllowedDomains: []string{"unqueried.test"},
+			},
 		}
 		if bootstrap {
 			return opts
@@ -311,7 +313,7 @@ func GenExchange(filters []egresseddie.FilterOptions) *rapid.Generator[exchange]
 		if rapid.IntRange(0, 3).Draw(t, "flawed") != 0 {
 			return e
 		}
-		switch rapid.SampledFrom([]string{"questionType", "additionalRecord", "prefixLabels", "deniedAnswerIP", "malformedRequest"}).Draw(t, "flaw") {
+		switch rapid.SampledFrom([]string{"questionType", "additionalRecord", "invalidName", "deniedAnswerIP", "malformedRequest"}).Draw(t, "flaw") {
 		case "questionType":
 			// TXT is not a question type Egress Eddie allows through. A TXT
 			// answer would be rejected for its RR type as well, so the answer
@@ -323,14 +325,13 @@ func GenExchange(filters []egresseddie.FilterOptions) *rapid.Generator[exchange]
 			}
 		case "additionalRecord":
 			e.extra, e.fixable = true, false
-		case "prefixLabels":
-			// A name whose leading underscore label doesn't parse as a config
-			// domain for its question type, so the name can't be allowed. The
-			// answers are dropped so the malformed question is the only
-			// rejection: a target answer here would hang off a question that
-			// isn't a usable domain, and so legitimately has no parent to
-			// attribute it to.
-			e.name, e.answers, e.fixable = "_bogus."+base, nil, false
+		case "invalidName":
+			// An underscore anywhere but the start of a label makes the name
+			// illegal, so it can never be a config entry. The answers are
+			// dropped so the invalid question is the only rejection: a target
+			// answer here would hang off a question that isn't a usable
+			// domain, and so legitimately has no parent to attribute it to.
+			e.name, e.answers, e.fixable = "bad_label."+base, nil, false
 		case "malformedRequest":
 			// A response sent as a request. It is rejected before it can be
 			// forwarded, which is the only time Egress Eddie reports the
@@ -349,8 +350,8 @@ func GenExchange(filters []egresseddie.FilterOptions) *rapid.Generator[exchange]
 }
 
 // questionName shapes a question name for its type: SRV, SVCB and HTTPS names
-// carry "_service._proto" prefix labels that Egress Eddie strips before
-// matching, and it is picky about how many.
+// carry "_service._proto" prefix labels, which Egress Eddie matches as part of
+// the name rather than stripping.
 func questionName(t *rapid.T, qtype uint16, base string) string {
 	switch qtype {
 	case dns.TypeSRV:
@@ -486,8 +487,8 @@ func (s *scenario) serve(t *rapid.T, conf []byte, permissive bool) (string, []ex
 
 	sender := new(egresseddie.MockSender)
 	config.SetSender(sender)
-	config.SetEnforcerCreator(func(*egresseddie.FilterOptions) (egresseddie.Enforcer, error) {
-		return egresseddie.NewMockEnforcer(), nil
+	config.SetEnforcer(func(string, *zap.Logger) egresseddie.Enforcer {
+		return egresseddie.NewMockEnforcer()
 	})
 
 	var logs bytes.Buffer
@@ -495,7 +496,7 @@ func (s *scenario) serve(t *rapid.T, conf []byte, permissive bool) (string, []ex
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}
-	t.Cleanup(func() { egresseddie.StopFilters(servers) })
+	t.Cleanup(func() { egresseddie.CloseFilters(servers) })
 
 	handlers := make(map[string]dns.Handler, len(servers))
 	for _, srv := range servers {
@@ -783,32 +784,21 @@ func rrTypeName(rrType uint16) string {
 
 // --- prefix-label stripping --------------------------------------------------
 
-// TestPrefixLabelsNotStripped checks that ee-configgen does not strip a rejected
-// name's leading underscore-prefixed label for the query types Egress Eddie
-// matches verbatim (every allowed type but SRV/HTTPS/SVCB). Such a name isn't a
-// legal config domain and Egress Eddie blocks it as-is, so proposing the bare
-// parent under it would mislead the operator: the matchers are exact, not
-// subdomain, so the parent can never unblock the name. The rejection must be
-// surfaced as a note instead.
-//
-// The mirror case — SRV/HTTPS/SVCB names that Egress Eddie does strip down to
-// their parent — is already covered end-to-end by TestProposedConfig's fixable
-// path, so it isn't repeated here. TestProposedConfig can't see this case,
-// though: it marks such rejections unfixable and only checks that one was
-// logged, never what the tool proposed for it.
+// TestPrefixLabelsNotStripped checks that ee-configgen proposes a rejected name
+// with its leading underscore-prefixed labels intact, for every query type.
+// Egress Eddie no longer strips those labels for any type, so the name it
+// blocked is the name that has to be allowed; proposing the bare parent under
+// it would mislead the operator, as the matchers are exact rather than
+// subdomain and the parent can never unblock the name.
 func TestPrefixLabelsNotStripped(t *testing.T) {
 	t.Parallel()
 
-	// The question types Egress Eddie matches verbatim: everything it allows
-	// except the SRV/HTTPS/SVCB ones it strips prefix labels for.
-	verbatimTypes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX}
-
 	rapid.Check(t, func(t *rapid.T) {
-		qtype := rapid.SampledFrom(verbatimTypes).Draw(t, "qtype")
+		qtype := rapid.SampledFrom(questionTypes).Draw(t, "qtype")
 		base := rapid.SampledFrom(trafficDomains).Draw(t, "base")
-		// A leading underscore label, which isn't a legal config domain and
-		// which Egress Eddie doesn't strip for this type.
-		name := "_bogus." + base
+		// Prefix labels of the kind Egress Eddie used to strip for SRV, HTTPS
+		// and SVCB, drawn for every question type it allows.
+		name := "_sip._tcp." + base
 
 		s := &scenario{
 			filters: []egresseddie.FilterOptions{{
@@ -817,7 +807,9 @@ func TestPrefixLabelsNotStripped(t *testing.T) {
 				DisallowedAction: "drop",
 				// A bootstrap allowlist nothing queries, so name is blocked and
 				// has to be learned from the logs.
-				AllowedDomains: []string{"unqueried.test"},
+				SubFilterOptions: egresseddie.SubFilterOptions{
+					AllowedDomains: []string{"unqueried.test"},
+				},
 			}},
 			exchanges: []exchange{{
 				filter: "filter-0",
@@ -843,10 +835,8 @@ func TestPrefixLabelsNotStripped(t *testing.T) {
 			t.Fatalf("%s %q: bare parent %q was proposed, but allowing it can't unblock the verbatim-matched name:\n%s",
 				rrTypeName(qtype), name, base, logs)
 		}
-		// The name can't be a config entry, so it has to be surfaced as a note
-		// rather than dropped silently.
-		if len(ff.notes) == 0 {
-			t.Fatalf("%s %q: name was neither proposed nor noted:\n%s", rrTypeName(qtype), name, logs)
+		if !hasDomainCandidate(ff, egresseddie.PrepareDomainName(name)) {
+			t.Fatalf("%s %q: the name that was blocked was not proposed:\n%s", rrTypeName(qtype), name, logs)
 		}
 	})
 }
@@ -888,22 +878,33 @@ func TestAllowAllDomains(t *testing.T) {
 
 	// A normal filter would propose both candidates, or the allow-all checks
 	// below prove nothing.
-	normal := &egresseddie.FilterOptions{Name: "filter-0", AllowedDomains: []string{"unqueried.test"}}
+	normal := &egresseddie.FilterOptions{
+		Name:             "filter-0",
+		SubFilterOptions: egresseddie.SubFilterOptions{AllowedDomains: []string{"unqueried.test"}},
+	}
 	if d, tg := newFindings().resolve(normal); len(d) == 0 || len(tg) == 0 {
 		t.Fatalf("setup: a normal filter proposed domains %v, targets %v, want both non-empty", d, tg)
 	}
 
 	// resolve must short-circuit on an allow-all filter.
-	if d, tg := newFindings().resolve(&egresseddie.FilterOptions{Name: "filter-0", AllowAllDomains: true}); d != nil || tg != nil {
+	allowAll := &egresseddie.FilterOptions{
+		Name:             "filter-0",
+		SubFilterOptions: egresseddie.SubFilterOptions{AllowAllDomains: true},
+	}
+	if d, tg := newFindings().resolve(allowAll); d != nil || tg != nil {
 		t.Fatalf("allow-all filter: resolve proposed domains %v, targets %v, want none", d, tg)
 	}
 
 	// buildConfig must leave an existing allow-all filter exactly as it was.
 	existing := &egresseddie.Config{
 		TableName: "egress-eddie",
-		Filters:   []egresseddie.FilterOptions{{Name: "filter-0", ListenPort: 5301, AllowAllDomains: true}},
+		Filters: []egresseddie.FilterOptions{{
+			Name:             "filter-0",
+			ListenPort:       5301,
+			SubFilterOptions: egresseddie.SubFilterOptions{AllowAllDomains: true},
+		}},
 	}
-	proposed, newFilters, _ := buildConfig(existing, map[string]*filterFindings{"filter-0": newFindings()})
+	proposed, newFilters, _, _ := buildConfig(existing, map[string]*filterFindings{"filter-0": newFindings()})
 	if len(newFilters) != 0 {
 		t.Fatalf("buildConfig created filters %v for an allow-all config", newFilters)
 	}
@@ -916,6 +917,76 @@ func TestAllowAllDomains(t *testing.T) {
 	}
 	if len(f.AllowedDomains) != 0 || len(f.AllowedTargets) != 0 {
 		t.Fatalf("buildConfig added entries to allow-all filter-0: domains %v, targets %v", f.AllowedDomains, f.AllowedTargets)
+	}
+}
+
+// --- subfilters --------------------------------------------------------------
+
+// TestSubFilters checks how a filter's subfilters are taken into account: a
+// name any of them allows is already allowed, a filter with a single subfilter
+// has an unambiguous place for new names, and one with several does not, so it
+// is reported for the operator to resolve by hand.
+func TestSubFilters(t *testing.T) {
+	t.Parallel()
+
+	newFindings := func() *filterFindings {
+		ff := &filterFindings{
+			name:       "filter-0",
+			candidates: make(map[string]*candidate),
+			notes:      make(map[string]*note),
+		}
+		addTestCandidate(ff, "blocked.test", false, nil)
+		addTestCandidate(ff, "web.test", false, nil)
+		addTestCandidate(ff, "edge.cdn.test", true, []string{"cdn.blocked.test"})
+
+		return ff
+	}
+	multi := []egresseddie.SubFilterOptions{
+		{Name: "http", AllowedDomains: []string{"unqueried.test"}},
+		{Name: "smtp", AllowedDomains: []string{"web.test"}},
+	}
+
+	domains, targets := newFindings().resolve(&egresseddie.FilterOptions{Name: "filter-0", SubFilters: multi})
+	if slices.Contains(domains, "web.test") {
+		t.Fatalf("proposed \"web.test\", which the second subfilter already allows: %v", domains)
+	}
+	if !slices.Contains(domains, "blocked.test") || !slices.Contains(targets, "edge.cdn.test") {
+		t.Fatalf("names no subfilter allows were not proposed: domains %v, targets %v", domains, targets)
+	}
+
+	// A single subfilter is the only place new names can go.
+	existing := &egresseddie.Config{Filters: []egresseddie.FilterOptions{{
+		Name:       "filter-0",
+		ListenPort: 5301,
+		SubFilters: []egresseddie.SubFilterOptions{{Name: "http", AllowedDomains: []string{"unqueried.test"}}},
+	}}}
+	proposed, _, ambiguous, _ := buildConfig(existing, map[string]*filterFindings{"filter-0": newFindings()})
+	if len(ambiguous) != 0 {
+		t.Fatalf("filter with one subfilter was reported as ambiguous: %v", ambiguous)
+	}
+	sf := filterByName(proposed, "filter-0").SubFilters[0]
+	if !slices.Contains(sf.AllowedDomains, "blocked.test") || !slices.Contains(sf.AllowedTargets, "edge.cdn.test") {
+		t.Fatalf("names were not added to the only subfilter: domains %v, targets %v", sf.AllowedDomains, sf.AllowedTargets)
+	}
+	if n := len(existing.Filters[0].SubFilters[0].AllowedDomains); n != 1 {
+		t.Fatalf("buildConfig wrote %d domains through to the config it was given", n)
+	}
+
+	// With several subfilters there is no telling which should allow the
+	// names, so the filter is left alone and reported instead.
+	existing = &egresseddie.Config{Filters: []egresseddie.FilterOptions{{
+		Name:       "filter-0",
+		ListenPort: 5301,
+		SubFilters: multi,
+	}}}
+	proposed, _, ambiguous, _ = buildConfig(existing, map[string]*filterFindings{"filter-0": newFindings()})
+	if !slices.Equal(ambiguous, []string{"filter-0"}) {
+		t.Fatalf("filter with several subfilters was not reported as ambiguous: %v", ambiguous)
+	}
+	for _, sf := range filterByName(proposed, "filter-0").SubFilters {
+		if len(sf.AllowedDomains) != 1 || len(sf.AllowedTargets) != 0 {
+			t.Fatalf("subfilter %q was modified: domains %v, targets %v", sf.Name, sf.AllowedDomains, sf.AllowedTargets)
+		}
 	}
 }
 
