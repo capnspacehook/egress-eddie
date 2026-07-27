@@ -38,6 +38,8 @@ const (
 
 // this must be kept up to date with the type switches in validateAnswers
 var (
+	// TODO: allow CNAME in answers only by default, is valid in requests
+	// but unusual, also remove MX from default?
 	allowedRRTypes = []uint16{
 		dns.TypeA,
 		dns.TypeAAAA,
@@ -663,7 +665,7 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 
-	res, err := f.validateName(ri.Type, ri.Name, matchAllSubfilters)
+	res, err := f.domainAllowed(ri.Name, matchAllSubfilters)
 	if err != nil {
 		if errGate.stop(fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)) {
 			return ri, 0, errGate
@@ -829,14 +831,6 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			}
 		}
 
-		// if the owner name matches the question name it's safe to
-		// gate on the question's RR type for prefix stripping; this
-		// allows CNAME responses with prefix labels from SRV requests
-		// for example
-		rrType := ansRRType
-		if strings.EqualFold(reqInfo.Name, h.Name) {
-			rrType = reqInfo.Type
-		}
 		// if the owner name is a target from a previously allowed RR
 		// it's safe to allow it
 		ownerRes := reqRes
@@ -845,7 +839,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			ownerRes = mi.res
 		} else {
 			var err error
-			ownerRes, err = f.validateName(rrType, h.Name, reqRes)
+			ownerRes, err = f.domainAllowed(h.Name, reqRes)
 			if err != nil {
 				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
 					return ipsToAllow, targetsToAllow, errGate
@@ -919,7 +913,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 		// matched the owner name
 		targetRes, err := f.targetAllowed(target, ownerRes)
 		if err != nil {
-			if errGate.stop(fmt.Errorf("validating target domain name %q in answer of RR type %s: %w", target, rrTypeToString(rrType), err)) {
+			if errGate.stop(fmt.Errorf("validating target domain name %q in answer of RR type %s: %w", target, rrTypeToString(ansRRType), err)) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
@@ -932,45 +926,6 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 	}
 
 	return ipsToAllow, targetsToAllow, errGate.result()
-}
-
-func (f *Filter) validateName(qtype uint16, name string, restrictRes nameMatchRes) (nameMatchRes, error) {
-	// strip prefix labels from appropriate question types, ex a domain
-	// for a SRV record might begin with '_https._tcp'
-	var strippedName string
-	switch qtype {
-	case dns.TypeSRV:
-		s, labelsStripped := StripPrefixLabels(name)
-		if labelsStripped < 2 {
-			return 0, errors.New("not enough prefix labels")
-		} else if labelsStripped > 2 {
-			return 0, errors.New("too many prefix labels")
-		}
-		strippedName = s
-	case dns.TypeHTTPS:
-		s, labelsStripped := StripPrefixLabels(name)
-		if labelsStripped != 0 && labelsStripped != 2 {
-			return 0, errors.New("unexpected number of prefix labels")
-		}
-		strippedName = s
-	case dns.TypeSVCB:
-		s, labelsStripped := StripPrefixLabels(name)
-		if labelsStripped == 0 {
-			return 0, errors.New("no prefix labels")
-		} else if labelsStripped > 2 {
-			return 0, errors.New("too many prefix labels")
-		}
-		strippedName = s
-	default:
-		strippedName = name
-	}
-
-	res, err := f.domainAllowed(strippedName, restrictRes)
-	if !res.any() || err != nil {
-		return 0, err
-	}
-
-	return res, nil
 }
 
 // domainAllowed checks if a domain name from a question or an owner
@@ -992,12 +947,12 @@ func (f *Filter) targetAllowed(target string, restrictRes nameMatchRes) (nameMat
 }
 
 func (f *Filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTarget bool) (nameMatchRes, error) {
-	err := ValidDomainName(domain)
+	lowerDomain := PrepareDomainName(domain)
+	err := ValidDomainName(lowerDomain)
 	if err != nil {
 		return 0, err
 	}
 
-	lowerDomain := PrepareDomainName(domain)
 	f.logger.Debug("checking if domain is allowed", zap.String("domain", lowerDomain))
 
 	res := f.matchName(lowerDomain, restrictRes, 0, false)

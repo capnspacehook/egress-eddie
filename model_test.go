@@ -94,11 +94,13 @@ func norm(name string) string {
 }
 
 func inAllowedDomains(name string) bool {
-	return norm(name) == allowedDomain
+	normed := norm(name)
+	return normed == allowedDomain || normed == allowedServiceDomain
 }
 
 func inAllowedTargets(name string) bool {
-	return norm(name) == allowedTarget
+	normed := norm(name)
+	return normed == allowedTarget || normed == allowedServiceTarget
 }
 
 // wellFormedName reports whether validDomainName accepts the (normalized) name,
@@ -147,7 +149,7 @@ func (m *model) requestOutcome(t *rapid.T, req *dns.Msg) (reaches bool, oc outco
 		t.Logf("request question type %s is not allowed", rrTypeToString(qtype))
 		return false, outActionRcode
 	}
-	if !m.validateName(qtype, h.Name) {
+	if !m.domainAllowed(h.Name) {
 		t.Log("request question name is not allowed")
 		return false, outActionRcode
 	}
@@ -218,37 +220,6 @@ func (m *model) responseOutcome(t *rapid.T, req, resp *dns.Msg, mismatchID, mism
 	return outActionRcode
 }
 
-// validateName mirrors (*filter).validateName: it applies the qtype-driven
-// _prefix-label rules using the production StripPrefixLabels (format logic,
-// safe to share), then the membership check.
-func (m *model) validateName(qtype uint16, name string) bool {
-	var stripped string
-	switch qtype {
-	case dns.TypeSRV:
-		s, n := StripPrefixLabels(name)
-		if n != 2 {
-			return false
-		}
-		stripped = s
-	case dns.TypeHTTPS:
-		s, n := StripPrefixLabels(name)
-		if n != 0 && n != 2 {
-			return false
-		}
-		stripped = s
-	case dns.TypeSVCB:
-		s, n := StripPrefixLabels(name)
-		if n == 0 || n > 2 {
-			return false
-		}
-		stripped = s
-	default:
-		stripped = name
-	}
-
-	return m.domainAllowed(stripped)
-}
-
 // domainAllowed mirrors (*filter).domainNameAllowed with isTarget=false: a valid
 // name is allowed if it's an allowed domain or has been accumulated as an
 // allowed target by a previously accepted answer.
@@ -288,8 +259,6 @@ func (m *model) answersValid(t *rapid.T, req *dns.Msg, answers []dns.RR) bool {
 	accumulated := make(map[string]bool)
 	reqQHdr := req.Question[0].Header()
 	reqClass := reqQHdr.Class
-	reqQName := reqQHdr.Name
-	reqQType := dns.RRToType(req.Question[0])
 
 	for _, a := range answers {
 		h := a.Header()
@@ -303,12 +272,8 @@ func (m *model) answersValid(t *rapid.T, req *dns.Msg, answers []dns.RR) bool {
 			return false
 		}
 
-		rrType := ansRRType
-		if strings.EqualFold(reqQName, h.Name) {
-			rrType = reqQType
-		}
 		if !accumulated[norm(h.Name)] {
-			if !m.validateName(rrType, h.Name) {
+			if !m.domainAllowed(h.Name) {
 				t.Logf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))
 				return false
 			}
@@ -387,7 +352,7 @@ type soaWant struct {
 // question name survive, with their TTLs clamped. It must be called before the
 // filter runs, as stripResponse zeroes the SOA fields in place. dnsutil.IsBelow
 // is the DNS library's ancestor check rather than code under test, so it's safe
-// to share here, like StripPrefixLabels above.
+// to share here.
 func (m *model) expectedAuthority(req, resp *dns.Msg) []soaWant {
 	if resp.Rcode == dns.RcodeSuccess {
 		return nil

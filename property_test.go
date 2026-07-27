@@ -18,9 +18,11 @@ import (
 
 const (
 	// In allowedDomains: a question / owner with this name is allowed.
-	allowedDomain = "allowed.test"
+	allowedDomain        = "allowed.test"
+	allowedServiceDomain = "_http._tcp.allowed.test"
 	// In allowedTargets: legal only as an RR target, never as a question.
-	allowedTarget = "target.test"
+	allowedTarget        = "target.test"
+	allowedServiceTarget = "_http._tcp.target.test"
 	// Not in any list: only ever reachable if accumulated as a target by a
 	// prior accepted chain answer.
 	chainDomainA = "chain-a.test"
@@ -40,7 +42,9 @@ var (
 	// Well-formed names. Config-list membership is by normalized value.
 	wellFormedNames = []taggedName{
 		{allowedDomain, true},
+		{allowedServiceDomain, true},
 		{allowedTarget, true},
+		{allowedServiceTarget, true},
 		{chainDomainA, true},
 		{chainDomainB, true},
 		{disallowedDomain, true},
@@ -50,6 +54,8 @@ var (
 	malformedNames = []taggedName{
 		{"-bad.test", false}, // label starts with a dash
 		{"bad-.test", false}, // label ends with a dash
+		{"bad._test", false}, // last label starts with an underscore
+		{"_bad-test", false}, // last (only) label starts with an underscore
 	}
 	// nameValidity maps a normalized name to its known well-formedness, built
 	// from the tagged pools. wellFormedName consults this instead of calling
@@ -108,8 +114,8 @@ func testFilterState(t *rapid.T) {
 			MaxTTL:           new(time.Duration(maxTTL) * time.Second),
 			DisallowedAction: actionString(action),
 			SubFilterOptions: SubFilterOptions{
-				AllowedDomains: []string{allowedDomain},
-				AllowedTargets: []string{allowedTarget},
+				AllowedDomains: []string{allowedDomain, allowedServiceDomain},
+				AllowedTargets: []string{allowedTarget, allowedServiceTarget},
 			},
 			AllowedAnswerCIDRs:    allowedCIDRs,
 			DisallowedAnswerCIDRs: disallowedCIDRs,
@@ -325,8 +331,8 @@ func actionString(a disallowedAction) string {
 }
 
 func drawAnswerCIDRs(t *rapid.T) (allowed, disallowed []netip.Prefix) {
-	allowed = dedupPrefixes(drawPrefixes(t, "allowedCIDR"))
-	for _, p := range dedupPrefixes(drawPrefixes(t, "disallowedCIDR")) {
+	allowed = dedupIPPrefixes(drawIPPrefixes(t, "allowedCIDR"))
+	for _, p := range dedupIPPrefixes(drawIPPrefixes(t, "disallowedCIDR")) {
 		if !overlapsAny(p, allowed) {
 			disallowed = append(disallowed, p)
 		}
@@ -334,7 +340,7 @@ func drawAnswerCIDRs(t *rapid.T) (allowed, disallowed []netip.Prefix) {
 	return allowed, disallowed
 }
 
-func drawPrefixes(t *rapid.T, label string) []netip.Prefix {
+func drawIPPrefixes(t *rapid.T, label string) []netip.Prefix {
 	n := rapid.IntRange(0, 3).Draw(t, label+"Count")
 	out := make([]netip.Prefix, n)
 	for i := range out {
@@ -347,7 +353,7 @@ func drawPrefixes(t *rapid.T, label string) []netip.Prefix {
 	return out
 }
 
-func dedupPrefixes(ps []netip.Prefix) []netip.Prefix {
+func dedupIPPrefixes(ps []netip.Prefix) []netip.Prefix {
 	seen := make(map[netip.Prefix]bool, len(ps))
 	out := ps[:0:0]
 	for _, p := range ps {
@@ -418,7 +424,7 @@ func genQuestion(t *rapid.T) dns.RR {
 	qType := genQType(t)
 	q := dns.TypeToRR[qType]()
 	qh := q.Header()
-	qh.Name = dnsutil.Fqdn(genName(t, genBaseName(t), qType))
+	qh.Name = dnsutil.Fqdn(genName(t, genBaseName(t)))
 	qh.Class = genClass(t)
 	return q
 }
@@ -454,7 +460,7 @@ func genResponseMsg(t *rapid.T, req *dns.Msg) *dns.Msg {
 		qHdr.Class = reqQHdr.Class
 
 		if rapid.IntRange(0, 4).Draw(t, "mismatchQName") == 0 {
-			qHdr.Name = genName(t, genBaseName(t), qType)
+			qHdr.Name = genName(t, genBaseName(t))
 		}
 		if rapid.IntRange(0, 4).Draw(t, "mismatchClass") == 0 {
 			qHdr.Class = genClass(t)
@@ -620,9 +626,7 @@ func genTarget(t *rapid.T) string {
 		return "." // root domain is allowed
 	}
 	base := genBaseName(t)
-	// set the qtype to 0 to hit the default case were no prefixes
-	// are common
-	target := genPrefixLabels(t, prefixCountsFor(t, 0)) + base
+	target := genPrefixLabels(t) + base
 	return dnsutil.Fqdn(genCase(t, target))
 }
 
@@ -637,34 +641,21 @@ func genBaseName(t *rapid.T) string {
 	return rapid.SampledFrom(wellFormedNames).Draw(t, "goodName").name
 }
 
-// genName builds a wire name: base domain, optional qtype-appropriate prefix
-// labels, and 0x20 casing.
-func genName(t *rapid.T, base string, qtype uint16) string {
-	return genCase(t, genPrefixLabels(t, prefixCountsFor(t, qtype))+base)
+// genName builds a wire name: base domain, optional prefix labels,
+// and 0x20 casing.
+func genName(t *rapid.T, base string) string {
+	return genCase(t, genPrefixLabels(t)+base)
 }
 
-// prefixCountsFor biases the number of _prefix labels toward the values that
-// make a name valid for the given qtype, while still drawing invalid counts so
-// both paths are exercised.
-func prefixCountsFor(t *rapid.T, qtype uint16) int {
-	var counts []int
-	switch qtype {
-	case dns.TypeSRV: // valid: exactly 2
-		counts = []int{2, 2, 2, 2, 0, 1, 3}
-	case dns.TypeHTTPS: // valid: 0 or 2
-		counts = []int{0, 0, 2, 2, 1, 3}
-	case dns.TypeSVCB: // valid: 1 or 2
-		counts = []int{1, 1, 2, 2, 0, 3}
-	default: // valid: 0
-		counts = []int{0, 0, 0, 0, 1, 2, 3}
+// genPrefixLabels rarely returns 1 or 2 leading "_label." prefix labels
+// (e.g. "_sip._tcp."), but more often returns no prefix labels at all.
+func genPrefixLabels(t *rapid.T) string {
+	if rapid.IntRange(0, 7).Draw(t, "addPrefixLabels") == 0 {
+		return ""
 	}
-	return rapid.SampledFrom(counts).Draw(t, "nPrefixLabels")
-}
 
-// genPrefixLabels returns n leading "_label." prefix labels (e.g. "_sip._tcp.").
-func genPrefixLabels(t *rapid.T, n int) string {
 	var sb strings.Builder
-	for range n {
+	for range rapid.IntRange(1, 2).Draw(t, "nPrefixLabels") {
 		sb.WriteString(rapid.SampledFrom([]string{"_http", "_https", "_sip", "_tcp", "_udp"}).Draw(t, "prefixLabel"))
 		sb.WriteByte('.')
 	}

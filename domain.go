@@ -4,10 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-
-	"codeberg.org/miekg/dns/dnsutil"
 )
 
+// ValidDomainName strictly checks a domain name and returns an error if
+// it is invalid. It assumes the domain name is not a fully qualified
+// domain name.
 func ValidDomainName(dn string) error {
 	if dn == "" {
 		return errors.New("is empty")
@@ -21,11 +22,16 @@ func ValidDomainName(dn string) error {
 
 	labelLen := 0
 	lastRune := rune(-1)
+	underscorePrefixed := false
 	for _, r := range dn {
 		labelLen++
 
-		if labelLen == 1 && r == '-' {
+		if (labelLen == 1 || (labelLen == 2 && underscorePrefixed)) && r == '-' {
 			return errors.New("label starts with a dash")
+		} else if labelLen == 1 && r == '_' {
+			lastRune = r
+			underscorePrefixed = true
+			continue
 		}
 
 		if r == '.' {
@@ -33,11 +39,14 @@ func ValidDomainName(dn string) error {
 				return errors.New("label exceeds 63 characters")
 			} else if lastRune == '-' {
 				return errors.New("label ends with a dash")
+			} else if labelLen == 2 && lastRune == '_' {
+				return errors.New("label contains only an underscore")
 			} else if labelLen == 1 && lastRune == '.' {
 				return errors.New("label is empty")
 			}
 
 			labelLen = 0
+			underscorePrefixed = false
 		} else if !validDomainRune(r) {
 			return fmt.Errorf("contains illegal character %c", r)
 		}
@@ -49,6 +58,8 @@ func ValidDomainName(dn string) error {
 		return errors.New("label exceeds 63 characters")
 	} else if lastRune == '-' {
 		return errors.New("label ends with a dash")
+	} else if underscorePrefixed {
+		return errors.New("last label starts with an underscore")
 	}
 
 	return nil
@@ -59,42 +70,6 @@ func validDomainRune(r rune) bool {
 		return true
 	}
 	return false
-}
-
-func StripPrefixLabels(domain string) (string, int) {
-	if domain == "" {
-		return "", 0
-	}
-
-	var numFound int
-	if domain[0] != '_' {
-		return domain, 0
-	}
-
-	idx, end := dnsutil.Next(domain, 0)
-	if end {
-		return domain, 0
-	}
-	numFound++
-
-	// max number of prefixed labels for all record types we support
-	// is 2, but we want to know if more than 2 prefix labels were
-	// found
-	for range 2 {
-		if domain[idx] != '_' {
-			break
-		}
-
-		i, end := dnsutil.Next(domain, idx)
-		if end {
-			break
-		}
-
-		idx = i
-		numFound++
-	}
-
-	return domain[idx:], numFound
 }
 
 // PrepareDomainName removes a trailing dot and lowercases the domain

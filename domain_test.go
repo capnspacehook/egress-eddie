@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/matryer/is"
-	"pgregory.net/rapid"
 )
 
 func TestValidDomainName(t *testing.T) {
@@ -33,9 +32,37 @@ func TestValidDomainName(t *testing.T) {
 			domainName: "domain.com.",
 		},
 		{
-			name:       "with underscore",
+			name:       "valid with underscore prefix label",
+			domainName: "_domain.com",
+		},
+		{
+			name:       "valid with underscore labels",
+			domainName: "_ssh._tcp.domain.com",
+		},
+		{
+			name:       "with underscore in middle of label",
 			domainName: "domain_name.com",
 			err:        "contains illegal character _",
+		},
+		{
+			name:       "underscore then dash label",
+			domainName: "_-domain.com",
+			err:        "label starts with a dash",
+		},
+		{
+			name:       "with underscore prefix label as last label",
+			domainName: "domain._com",
+			err:        "last label starts with an underscore",
+		},
+		{
+			name:       "only underscore label",
+			domainName: "_.domain.com",
+			err:        "label contains only an underscore",
+		},
+		{
+			name:       "only underscore",
+			domainName: "_",
+			err:        "last label starts with an underscore",
 		},
 		{
 			name:       "with symbol",
@@ -93,20 +120,4 @@ func TestValidDomainName(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestStripPrefixLabels(t *testing.T) {
-	t.Parallel()
-
-	rapid.Check(t, func(t *rapid.T) {
-		pd := GenPrefixedDomainName().Draw(t, "prefixedDomain")
-
-		stripped, numLabels := StripPrefixLabels(pd.Name)
-		if numLabels != pd.PrefixLabels {
-			t.Errorf("numLabels mismatch: want %d, got %d", pd.PrefixLabels, numLabels)
-		}
-		if stripped != pd.Name[pd.PostPrefixIdx:] {
-			t.Errorf("stripped name mismatch: want %q, got %q", pd.Name[pd.PostPrefixIdx:], stripped)
-		}
-	})
 }

@@ -78,6 +78,7 @@ func FuzzHandler(f *testing.F) {
 	me := NewMockEnforcer()
 	sender := &MockSender{}
 
+	// TODO: create random valid config with rapid?
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{

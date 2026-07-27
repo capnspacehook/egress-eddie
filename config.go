@@ -484,7 +484,9 @@ func checkPattern(pattern string) error {
 				if r >= 'A' && r <= 'Z' {
 					return fmt.Errorf("pattern contains uppercase character %c, only lowercase characters are allowed in patterns to allow for case-insensitive matching", r)
 				}
-				if !validDomainRune(r) {
+				// TODO: only allow underscores as the first character
+				// of a label
+				if !validDomainRune(r) && r != '_' {
 					return fmt.Errorf("pattern contains illegal character %c", r)
 				}
 			}
