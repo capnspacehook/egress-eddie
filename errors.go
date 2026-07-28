@@ -47,6 +47,11 @@ func (e *errorGate) stop(err error) bool {
 	return errors.Is(err, errMalformed)
 }
 
+// add adds a single error; the error must not be another errorGate.
+func (e *errorGate) add(err error) {
+	e.errs = append(e.errs, err)
+}
+
 // result returns nil if no errors have been recorded and the error
 // gate otherwise.
 func (e *errorGate) result() error {

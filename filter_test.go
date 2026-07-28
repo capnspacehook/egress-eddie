@@ -128,7 +128,7 @@ func TestAnswerHandling(t *testing.T) {
 }
 
 func testAnswerHandling(t *rapid.T) {
-	me := NewMockEnforcer()
+	me := NewMockEnforcer(zap.NewNop())
 	sender := &MockSender{}
 
 	numSubFilters := rapid.IntRange(2, 5).Draw(t, "numSubFilters")
@@ -547,7 +547,7 @@ func newFilter(t *testing.T, permissive bool) (*Filter, *MockEnforcer, *MockSend
 
 	is := is.New(t)
 
-	me := NewMockEnforcer()
+	me := NewMockEnforcer(zap.NewNop())
 	sender := &MockSender{}
 	config := &Config{
 		TableName: "egress-eddie",

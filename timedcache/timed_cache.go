@@ -150,12 +150,26 @@ func (t *TimedCache[K, V]) remove(ct *timedValue[V], key K) {
 	delete(t.cache, key)
 }
 
-// Stop kills all goroutines waiting on key deadlines. Keys are not
+// Clear stops all goroutines waiting on key deadlines and removes all
+// entries from the cache.
+func (t *TimedCache[K, V]) Clear() {
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
+
+	t.stop()
+	clear(t.cache)
+}
+
+// Stop stops all goroutines waiting on key deadlines. Keys are not
 // removed from the cache.
 func (t *TimedCache[K, V]) Stop() {
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
 
+	t.stop()
+}
+
+func (t *TimedCache[K, V]) stop() {
 	for _, ct := range t.cache {
 		ct.timer.Stop()
 	}

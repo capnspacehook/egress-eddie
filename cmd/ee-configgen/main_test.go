@@ -488,7 +488,7 @@ func (s *scenario) serve(t *rapid.T, conf []byte, permissive bool) (string, []ex
 	sender := new(egresseddie.MockSender)
 	config.SetSender(sender)
 	config.SetEnforcer(func(string, *zap.Logger) egresseddie.Enforcer {
-		return egresseddie.NewMockEnforcer()
+		return egresseddie.NewMockEnforcer(zap.NewNop())
 	})
 
 	var logs bytes.Buffer

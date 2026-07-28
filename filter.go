@@ -475,9 +475,12 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 				// if the request is malformed let the client know
 				// unless the disallowed action is to drop, then honor
 				// that
-				if resp == nil && f.action != drop && errors.Is(filterErr, errMalformed) {
+				isMalformed := errors.Is(filterErr, errMalformed)
+				if resp == nil && f.action != drop && isMalformed {
 					rcode = dns.RcodeFormatError
-				} else {
+				} else if !f.permissiveMode {
+					// requests are not disallowed in permissive mode so
+					// no action will be taken
 					switch f.action {
 					case drop:
 						return
@@ -486,6 +489,11 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 					case nxdomainRcode:
 						rcode = dns.RcodeNameError
 					}
+				}
+
+				// ensure a malformed response isn't sent to the client
+				if isMalformed && f.permissiveMode {
+					resp = nil
 				}
 			}
 		} else {
@@ -497,7 +505,7 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 
 		// send the response we have through if we're in permissive mode,
 		// but create a response if we don't have one
-		if !f.permissiveMode || resp == nil {
+		if !f.permissiveMode || resp == nil || rcode == dns.RcodeServerFailure {
 			resp = createResponse(req, rcode)
 		}
 	}
@@ -511,13 +519,22 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	logger.Debug("handled request")
 }
 
-func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, err error) {
+func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, retErr error) {
 	if f.sem != nil {
 		if !f.sem.TryAcquire(1) {
 			return nil, serveFailError(types.ErrLimitReached)
 		}
 		defer f.sem.Release(1)
 	}
+
+	errGate := f.newErrorGate()
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("panic: %v", r)
+			errGate.add(err)
+			retErr = serveFailError(errGate)
+		}
+	}()
 
 	// skip unpacking again if the message was never unpacked originally,
 	// this should only be possible in tests where handleRequest is called
@@ -531,7 +548,6 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		}
 	}
 
-	errGate := f.newErrorGate()
 	ri, reqRes, err := f.validateRequest(req)
 	if err != nil && errGate.stop(err) {
 		return nil, disallowedError(err)
@@ -582,6 +598,7 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	if err := f.prepareResponse(ri, req, resp, isUDP); err != nil {
 		return resp, serveFailError(err)
 	}
+
 	// don't handle answers if the response is not success
 	if resp.Rcode != dns.RcodeSuccess {
 		return resp, f.finalError(errGate)
@@ -698,16 +715,15 @@ func restoreRequestResponse(ri types.RequestInfo, req, resp *dns.Msg) {
 	req.Question[0].Header().Name = ri.OriginalName
 
 	if resp != nil {
+		resp.Data = resp.Data[:0]
+		// restore the ID and name originally in the request so clients
+		// can match the request to the response correctly
+		resp.ID = ri.OriginalID
 		// the response may not be validated so check just in case
 		if len(resp.Question) == 0 || resp.Question[0].Header() == nil {
 			return
 		}
-
-		// restore the ID and name originally in the request so clients
-		// can match the request to the response correctly
-		resp.ID = ri.OriginalID
 		resp.Question[0].Header().Name = ri.OriginalName
-		resp.Data = resp.Data[:0]
 	}
 }
 
@@ -814,9 +830,8 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 	for _, a := range resp.Answer {
 		h := a.Header()
 		if h == nil {
-			if errGate.stop(fmt.Errorf("%w: answer header is nil", errMalformed)) {
-				return ipsToAllow, targetsToAllow, errGate
-			}
+			errGate.add(fmt.Errorf("%w: answer header is nil", errMalformed))
+			return ipsToAllow, targetsToAllow, errGate
 		}
 
 		if h.Class != reqInfo.Class {
@@ -859,6 +874,10 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 		switch answer := a.(type) {
 		case *dns.A:
 			emptyTarget = true
+			if !answer.Addr.IsValid() {
+				errGate.add(fmt.Errorf("%w: IP address in A answer is invalid", errMalformed))
+				return ipsToAllow, targetsToAllow, errGate
+			}
 			if !answer.Addr.Is4() {
 				if errGate.stop(fmt.Errorf("IP address %s in A answer is not an IPv4 address", answer.Addr)) {
 					return ipsToAllow, targetsToAllow, errGate
@@ -872,6 +891,10 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			addMatch(ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
 		case *dns.AAAA:
 			emptyTarget = true
+			if !answer.Addr.IsValid() {
+				errGate.add(fmt.Errorf("%w: IP address in AAAA answer is invalid", errMalformed))
+				return ipsToAllow, targetsToAllow, errGate
+			}
 			if !answer.Addr.Is6() {
 				if errGate.stop(fmt.Errorf("IP address %s in AAAA answer is not an IPv6 address", answer.Addr)) {
 					return ipsToAllow, targetsToAllow, errGate

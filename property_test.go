@@ -96,7 +96,7 @@ func testFilterState(t *rapid.T) {
 	// are dropped so the config passes checkConfig's overlap check.
 	allowedCIDRs, disallowedCIDRs := drawAnswerCIDRs(t)
 
-	me := NewMockEnforcer()
+	me := NewMockEnforcer(logger)
 	sender := &MockSender{}
 
 	maxPossibleTTL := (24 * time.Hour) / time.Second

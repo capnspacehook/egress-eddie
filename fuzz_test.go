@@ -1,6 +1,7 @@
 package egresseddie
 
 import (
+	"bytes"
 	"flag"
 	"net/netip"
 	"os"
@@ -69,13 +70,15 @@ func FuzzHandler(f *testing.F) {
 			f.Fatalf("error reading response packet file: %v", err)
 		}
 
-		f.Add(reqBytes, respBytes, false)
-		f.Add(reqBytes, respBytes, true)
+		f.Add(reqBytes, respBytes, false, false)
+		f.Add(reqBytes, respBytes, true, false)
+		f.Add(reqBytes, respBytes, false, true)
+		f.Add(reqBytes, respBytes, true, true)
 	}
 
 	logger := createLogger(f)
 
-	me := NewMockEnforcer()
+	me := NewMockEnforcer(logger)
 	sender := &MockSender{}
 
 	// TODO: create random valid config with rapid?
@@ -108,19 +111,20 @@ func FuzzHandler(f *testing.F) {
 	filter := filters[0]
 	w := NewMockResponseWriter("mock")
 
-	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream bool) {
-		req := &dns.Msg{Data: reqBytes}
+	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream, permissiveMode bool) {
+		req := &dns.Msg{Data: bytes.Clone(reqBytes)}
 		// matches how dns.Server unpacks requests
 		req.Options = dns.MsgOptionUnpackQuestion
 		if err := req.Unpack(); err != nil {
 			t.SkipNow()
 		}
 
-		resp := &dns.Msg{Data: respBytes}
+		resp := &dns.Msg{Data: bytes.Clone(respBytes)}
 		resp.Options = dns.MsgOptionUnpack
 		if err := resp.Unpack(); err != nil {
 			t.SkipNow()
 		}
+		respIPs := respIPSnapshot(resp)
 
 		upstream := "tcp"
 		if udpUpstream {
@@ -130,7 +134,13 @@ func FuzzHandler(f *testing.F) {
 		sender.Prepare(upstream, true, true, resp, nil)
 		me.Clear()
 
+		filter.permissiveMode = permissiveMode
 		filter.handleRequest(t.Context(), logger, w, req)
+		t.Cleanup(func() {
+			for _, sf := range filter.subFilters {
+				sf.allowedTargets.Clear()
+			}
+		})
 
 		if !sender.called && me.Len() != 0 {
 			t.Fatalf("no response sent but %d IPs allowed", me.Len())
@@ -152,8 +162,28 @@ func FuzzHandler(f *testing.F) {
 			t.Fatalf("unexpected response rcode: %d", sentResp.Rcode)
 		}
 
+		// the request and response IDs and number of questions should
+		// always match
+		if sentResp.ID != req.ID {
+			t.Fatalf("response ID does not match request ID: want %d got %d", req.ID, sentResp.ID)
+		}
+		// in permissive mode the response is stripped but passed through
+		// so it may not have the same number of questions as the request
+		if !filter.permissiveMode && len(sentResp.Question) != len(req.Question) {
+			t.Fatalf("response question count does not match request question count: want %d got %d", len(req.Question), len(sentResp.Question))
+		}
+		// responses over UDP should always have the same question name
+		// with the same casing
+		if udpUpstream && len(req.Question) > 0 {
+			respQName := sentResp.Question[0].Header().Name
+			reqQName := req.Question[0].Header().Name
+			if respQName != reqQName {
+				t.Fatalf("response question name does not match request question name: want %s got %s", reqQName, respQName)
+			}
+		}
+
 		// responses over TCP should never be truncated
-		if !udpUpstream && sentResp.Truncated {
+		if !udpUpstream && !resp.Truncated && sentResp.Truncated {
 			t.Fatal("unexpected truncated response over TCP")
 		}
 		// pseudo and additional records should always be stripped out
@@ -175,7 +205,9 @@ func FuzzHandler(f *testing.F) {
 			t.Fatalf("unexpected answer records in response: %d", len(sentResp.Answer))
 		}
 
-		if sentResp.Rcode == dns.RcodeSuccess {
+		// the response is passed through even when it isn't validated
+		// in permissive mode so we can't assert anything about the answers
+		if !filter.permissiveMode && sentResp.Rcode == dns.RcodeSuccess {
 			if len(sentResp.Answer) != len(resp.Answer) {
 				t.Fatalf("response has %d answers, expected %d", len(sentResp.Answer), len(resp.Answer))
 			}
@@ -188,27 +220,43 @@ func FuzzHandler(f *testing.F) {
 		}
 
 		// if the response has a non-success rcode, no IPs should be allowed
-		wantAllowedIPs := make(map[netip.Addr]struct{})
-		if sentResp.Rcode == dns.RcodeSuccess {
-			for _, rr := range sentResp.Answer {
-				switch ans := rr.(type) {
-				case *dns.A:
-					wantAllowedIPs[ans.Addr] = struct{}{}
-				case *dns.AAAA:
-					wantAllowedIPs[ans.Addr] = struct{}{}
-				default:
-				}
-			}
+		var sentRespIPs map[netip.Addr]struct{}
+		// all IPs should be allowed in permissive mode unless they were
+		// rejected by CIDR filtering
+		if sentResp.Rcode == dns.RcodeSuccess || filter.permissiveMode {
+			sentRespIPs = respIPSnapshot(sentResp)
 		}
-		if len(wantAllowedIPs) != me.Len() {
-			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(wantAllowedIPs), me.Len())
+		allowedIPs := me.Snapshot()
+		if !filter.permissiveMode && len(sentRespIPs) != me.Len() {
+			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(sentRespIPs), me.Len())
 		}
 
-		allowedIPs := me.Snapshot()
-		for ip := range wantAllowedIPs {
+		// all IPs that were in the response to the client should be allowed
+		for ip := range sentRespIPs {
 			if _, ok := allowedIPs[ip]; !ok {
-				t.Errorf("IP %s is not allowed", ip)
+				t.Errorf("IP %s in client response is not allowed", ip)
+			}
+		}
+		// all IPs that were allowed should be in the original response
+		for ip := range allowedIPs {
+			if _, ok := respIPs[ip]; !ok {
+				t.Errorf("allowed IP %s is not in the response", ip)
 			}
 		}
 	})
+}
+
+func respIPSnapshot(resp *dns.Msg) map[netip.Addr]struct{} {
+	out := make(map[netip.Addr]struct{}, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		switch ans := rr.(type) {
+		case *dns.A:
+			out[ans.Addr] = struct{}{}
+		case *dns.AAAA:
+			out[ans.Addr] = struct{}{}
+		default:
+		}
+	}
+
+	return out
 }

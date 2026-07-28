@@ -19,6 +19,7 @@ import (
 
 	"codeberg.org/miekg/dns"
 	"github.com/google/nftables"
+	"go.uber.org/zap"
 )
 
 // enable to expand the fuzzing seed corpus
@@ -37,13 +38,15 @@ var (
 )
 
 type MockEnforcer struct {
+	logger   *zap.Logger
 	beginErr error
 
 	subEnforcers []*MockSubEnforcer
 }
 
 type MockSubEnforcer struct {
-	name string
+	name   string
+	logger *zap.Logger
 
 	ipv4 map[netip.Addr]uint32
 	ipv6 map[netip.Addr]uint32
@@ -51,8 +54,10 @@ type MockSubEnforcer struct {
 
 type MockEnforcerBatch struct{}
 
-func NewMockEnforcer() *MockEnforcer {
-	return new(MockEnforcer)
+func NewMockEnforcer(logger *zap.Logger) *MockEnforcer {
+	return &MockEnforcer{
+		logger: logger,
+	}
 }
 
 // SetErr injects an error to be returned by subsequent addIPs calls, or
@@ -64,9 +69,10 @@ func (m *MockEnforcer) SetBeginErr(err error) {
 
 func (m *MockEnforcer) AddSubEnforcer(name string) (SubEnforcer, error) {
 	se := &MockSubEnforcer{
-		name: name,
-		ipv4: make(map[netip.Addr]uint32),
-		ipv6: make(map[netip.Addr]uint32),
+		name:   name,
+		logger: m.logger,
+		ipv4:   make(map[netip.Addr]uint32),
+		ipv6:   make(map[netip.Addr]uint32),
 	}
 	m.subEnforcers = append(m.subEnforcers, se)
 	return se, nil
@@ -138,6 +144,7 @@ func (m *MockEnforcerBatch) Allow(subEnforcer SubEnforcer, ipsToAllow map[netip.
 		if ttl == 0 {
 			panic(fmt.Sprintf("enforcer: IP address %s added with a zero TTL", ip))
 		}
+		se.logger.Debug("allowing IP", zap.Stringer("ip", ip), zap.Uint32("ttl", ttl))
 
 		if ip.Is4() {
 			se.ipv4[ip] = ttl
