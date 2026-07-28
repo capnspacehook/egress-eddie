@@ -4,6 +4,7 @@ package egresseddie
 // reviewed by a human.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -337,9 +338,20 @@ func (m *MockResponseWriter) Response() (*dns.Msg, error) {
 	// Msg.WriteTo (used via io.Copy against a non-*net.UDPConn writer)
 	// length-prefixes the packed message with a uint16, so strip those
 	// two bytes before unpacking.
-	msg := &dns.Msg{Data: m.written[2:]}
+	written := bytes.Clone(m.written[2:])
+	msg := &dns.Msg{Data: bytes.Clone(written)}
 	if err := msg.Unpack(); err != nil {
 		return nil, fmt.Errorf("mockResponseWriter: unpacking response: %w", err)
 	}
+
+	// pack into a fresh buffer so the comparison isn't against itself
+	msg.Data = nil
+	if err := msg.Pack(); err != nil {
+		return nil, fmt.Errorf("mockResponseWriter: repacking written response: %w", err)
+	}
+	if !bytes.Equal(written, msg.Data) {
+		return nil, fmt.Errorf("mockResponseWriter: written response does not round trip:\nwritten: %x\nrepacked: %x", written, msg.Data)
+	}
+
 	return msg, nil
 }

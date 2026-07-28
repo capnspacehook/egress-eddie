@@ -507,6 +507,18 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 		// but create a response if we don't have one
 		if !f.permissiveMode || resp == nil || rcode == dns.RcodeServerFailure {
 			resp = createResponse(req, rcode)
+
+			// attempt to pack the response, remove all sections we haven't
+			// already if we can't and send a SERVFAIL
+			if err := resp.Pack(); err != nil {
+				logger.Warn("failed to pack response, stripping sections and sending SERVFAIL", f.dropErrorFields(err, resp)...)
+
+				resp.Question = resp.Question[:0]
+				resp.Answer = resp.Answer[:0]
+				resp.Ns = resp.Ns[:0]
+				resp.Rcode = dns.RcodeServerFailure
+				resp.Data = resp.Data[:0]
+			}
 		}
 	}
 	logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
@@ -1095,6 +1107,8 @@ func (f *Filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
 func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) error {
 	f.stripResponse(reqInfo, resp)
 
+	// pack the response so we can check early if is't malformed in a
+	// non-obvious way
 	if isUDP {
 		if err := resp.Pack(); err != nil {
 			return fmt.Errorf("packing response: %w", err)
@@ -1110,10 +1124,8 @@ func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, 
 				return fmt.Errorf("packing response: %w", err)
 			}
 		}
-	} else {
-		if err := resp.Pack(); err != nil {
-			return fmt.Errorf("packing response: %w", err)
-		}
+	} else if err := resp.Pack(); err != nil {
+		return fmt.Errorf("packing response: %w", err)
 	}
 
 	return nil

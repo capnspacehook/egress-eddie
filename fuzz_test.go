@@ -148,7 +148,7 @@ func FuzzHandler(f *testing.F) {
 
 		sentResp, err := w.Response()
 		if err != nil {
-			return
+			t.Fatal(err)
 		}
 
 		// if the request was never forwarded upstream we should never
@@ -167,14 +167,12 @@ func FuzzHandler(f *testing.F) {
 		if sentResp.ID != req.ID {
 			t.Fatalf("response ID does not match request ID: want %d got %d", req.ID, sentResp.ID)
 		}
-		// in permissive mode the response is stripped but passed through
-		// so it may not have the same number of questions as the request
-		if !filter.permissiveMode && len(sentResp.Question) != len(req.Question) {
-			t.Fatalf("response question count does not match request question count: want %d got %d", len(req.Question), len(sentResp.Question))
+		if len(sentResp.Question) > 1 {
+			t.Fatalf("response has more than 1 question: %d", len(sentResp.Question))
 		}
 		// responses over UDP should always have the same question name
 		// with the same casing
-		if udpUpstream && len(req.Question) > 0 {
+		if udpUpstream && len(req.Question) > 0 && len(sentResp.Question) > 0 {
 			respQName := sentResp.Question[0].Header().Name
 			reqQName := req.Question[0].Header().Name
 			if respQName != reqQName {

@@ -61,6 +61,10 @@ func createResponse(req *dns.Msg, rcode uint16) *dns.Msg {
 		Data: make([]byte, 0, len(req.Data)),
 	}
 	dnsutil.SetReply(resp, req)
+	// ensure responses always have one question
+	if len(resp.Question) > 1 {
+		resp.Question = resp.Question[:1]
+	}
 	resp.RecursionAvailable = true
 	resp.Rcode = rcode
 
