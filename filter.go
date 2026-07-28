@@ -782,16 +782,22 @@ func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	if len(resp.Question) == 0 {
 		return fmt.Errorf("%w: no questions in response", errMalformed)
 	}
+	// the message does not present as a response, if we send it to the
+	// client they will likely reject it
+	if !resp.Response {
+		return fmt.Errorf("%w: request sent as response", errMalformed)
+	}
+	// upstream miekg/dns sometimes packs multiple questions incorrectly
+	// and we want to reject this anyway to just return errMalformed to
+	// avoid getting the response packed and sent back to the client
 	if len(resp.Question) > 1 {
 		// drop DNS responses with more than one question; this is
 		// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
-		return fmt.Errorf("%d questions in response, expected 1", len(resp.Question))
+		return fmt.Errorf("%w: %d questions in response, expected 1", errMalformed, len(resp.Question))
 	}
+
 	if reqInfo.ID != resp.ID {
 		return errors.New("request and response IDs do not match")
-	}
-	if !resp.Response {
-		return errors.New("request sent as response")
 	}
 
 	// the response question should match the request's question
