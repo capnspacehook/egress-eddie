@@ -35,6 +35,8 @@ var (
 	// whose IPs can't be programmed.
 	ErrEnforcer = errors.New("mock enforcer failure")
 
+	ErrRoundTrip = errors.New("written response does not round trip")
+
 	defaultAddr = netip.MustParseAddr("127.0.0.1")
 )
 
@@ -347,10 +349,10 @@ func (m *MockResponseWriter) Response() (*dns.Msg, error) {
 	// pack into a fresh buffer so the comparison isn't against itself
 	msg.Data = nil
 	if err := msg.Pack(); err != nil {
-		return nil, fmt.Errorf("mockResponseWriter: repacking written response: %w", err)
+		return nil, fmt.Errorf("mockResponseWriter: %w: repacking written response: %w", ErrRoundTrip, err)
 	}
 	if !bytes.Equal(written, msg.Data) {
-		return nil, fmt.Errorf("mockResponseWriter: written response does not round trip:\nwritten: %x\nrepacked: %x", written, msg.Data)
+		return nil, fmt.Errorf("mockResponseWriter: %w: written response does not round trip:\nwritten: %x\nrepacked: %x", ErrRoundTrip, written, msg.Data)
 	}
 
 	return msg, nil
