@@ -22,6 +22,7 @@ import (
 	"codeberg.org/miekg/dns/pkg/pool"
 	"github.com/google/nftables"
 	"go.uber.org/zap"
+	"golang.org/x/net/netutil"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
@@ -318,16 +319,12 @@ func (f *Filter) newServer(listenPort uint16, network string, maxTCPConns uint) 
 	srv.UDPSize = dns.DefaultMsgSize
 	srv.MsgPool = pool.New(srv.UDPSize)
 
-	// Uncomment when https://codeberg.org/miekg/dns/issues/928 is fixed.
-	// Also use ListenFunc when https://codeberg.org/miekg/dns/issues/927 is fixed.
 	// Limit the number of TCP connections if configured
-	// if network == "tcp" && maxTCPConns > 0 {
-	// 	l, err := net.Listen("tcp", srv.Addr)
-	// 	if err != nil {
-	// 		return nil, fmt.Errorf("creating TCP listener: %w", err)
-	// 	}
-	// 	srv.Listener = netutil.LimitListener(l, int(maxTCPConns))
-	// }
+	if network == "tcp" && maxTCPConns > 0 {
+		srv.ListenFunc = func(s *dns.Server) {
+			s.Listener = netutil.LimitListener(s.Listener, int(maxTCPConns))
+		}
+	}
 
 	srv.MsgInvalidFunc = f.handleInvalidMsg
 	srv.MsgAcceptFunc = f.handleMsgAccept
