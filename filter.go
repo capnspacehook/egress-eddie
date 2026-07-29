@@ -419,9 +419,9 @@ func (f *Filter) newErrorGate() *errorGate {
 	return &errorGate{permissive: f.permissiveMode}
 }
 
-func (f *Filter) finalError(errGate *errorGate) error {
+func (f *Filter) finalError(errGate *errorGate) *filterError {
 	if f.permissiveMode && !errGate.empty() {
-		return disallowedError(errGate)
+		return errGate.disallowedError()
 	}
 	return nil
 }
@@ -443,61 +443,58 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
 
 	isUDP := dnsutil.Network(w) == "udp"
-	resp, err := f.forwardRequest(ctx, logger, req, isUDP)
-	if err != nil {
+	resp, filterErr := f.forwardRequest(ctx, logger, req, isUDP)
+	if filterErr != nil {
 		var rcode uint16
-		if filterErr, ok := errors.AsType[filterError](err); ok {
-			if filterErr.serveFail {
-				if resp != nil {
-					logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
-				} else {
-					logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
-				}
-				if errors.Is(err, types.ErrLimitReached) {
-					// if we've reached a limit don't return a SRVFAIL
-					// which will likely cause the client to immediately
-					// retry, exacerbating things
-					return
-				}
 
-				// if this an error on our part let the client know
-				rcode = dns.RcodeServerFailure
+		err := filterErr.error
+		if filterErr.serveFail {
+			if resp != nil {
+				logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
 			} else {
-				if resp != nil {
-					logger.Info("response rejected", f.dropReasonFields(err, resp)...)
-				} else {
-					logger.Info("request rejected", f.dropReasonFields(err, req)...)
-				}
+				logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
+			}
+			if errors.Is(err, types.ErrLimitReached) {
+				// if we've reached a limit don't return a SRVFAIL
+				// which will likely cause the client to immediately
+				// retry, exacerbating things
+				return
+			}
 
-				// if the request is malformed let the client know
-				// unless the disallowed action is to drop, then honor
-				// that
-				isMalformed := errors.Is(filterErr, errMalformed)
-				if resp == nil && f.action != drop && isMalformed {
-					rcode = dns.RcodeFormatError
-				} else if !f.permissiveMode {
-					// requests are not disallowed in permissive mode so
-					// no action will be taken
-					switch f.action {
-					case drop:
-						return
-					case refuseRcode:
-						rcode = dns.RcodeRefused
-					case nxdomainRcode:
-						rcode = dns.RcodeNameError
-					}
-				}
+			// if this an error on our part let the client know
+			rcode = dns.RcodeServerFailure
+		} else {
+			if resp != nil {
+				logger.Info("response rejected", f.dropReasonFields(err, resp)...)
+			} else {
+				logger.Info("request rejected", f.dropReasonFields(err, req)...)
+			}
 
-				// ensure a malformed response isn't sent to the client
-				if isMalformed && f.permissiveMode {
-					resp = nil
+			// if the request is malformed let the client know
+			// unless the disallowed action is to drop, then honor
+			// that
+			isMalformed := errors.Is(filterErr, errMalformed)
+			if resp == nil && f.action != drop && isMalformed {
+				rcode = dns.RcodeFormatError
+			} else if !f.permissiveMode {
+				// requests are not disallowed in permissive mode so
+				// no action will be taken
+				switch f.action {
+				case drop:
+					return
+				case refuseRcode:
+					rcode = dns.RcodeRefused
+				case nxdomainRcode:
+					rcode = dns.RcodeNameError
 				}
 			}
-		} else {
-			// all errors from forwardRequest should be filterError so
-			// this should never happen but handle it just in case
-			logger.Error("unknown error", zap.Error(err))
-			rcode = dns.RcodeServerFailure
+
+			// let the client know if the upstream response was
+			// malformed, the response will be non-nil if we're
+			// in permissive mode
+			if resp != nil && isMalformed && f.permissiveMode {
+				rcode = dns.RcodeServerFailure
+			}
 		}
 
 		// send the response we have through if we're in permissive mode,
@@ -528,20 +525,20 @@ func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.Re
 	logger.Debug("handled request")
 }
 
-func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, retErr error) {
+func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, retErr *filterError) {
+	errGate := f.newErrorGate()
+
 	if f.sem != nil {
 		if !f.sem.TryAcquire(1) {
-			return nil, serveFailError(types.ErrLimitReached)
+			return nil, errGate.serveFailError(types.ErrLimitReached)
 		}
 		defer f.sem.Release(1)
 	}
 
-	errGate := f.newErrorGate()
 	defer func() {
 		if r := recover(); r != nil {
 			err := fmt.Errorf("panic: %v", r)
-			errGate.add(err)
-			retErr = serveFailError(errGate)
+			retErr = errGate.serveFailError(err)
 		}
 	}()
 
@@ -553,13 +550,14 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		// want to unpack everything to check it thoroughly
 		req.Options = dns.MsgOptionUnpack
 		if err := req.Unpack(); err != nil {
-			return nil, disallowedError(fmt.Errorf("%w: unpacking request: %w", errMalformed, err))
+			errGate.add(fmt.Errorf("%w: unpacking request: %w", errMalformed, err))
+			return nil, errGate.disallowedError()
 		}
 	}
 
 	ri, reqRes, err := f.validateRequest(req)
 	if err != nil && errGate.stop(err) {
-		return nil, disallowedError(err)
+		return nil, errGate.disallowedError()
 	}
 
 	var udpUpstream bool
@@ -582,19 +580,19 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	}()
 
 	if err := prepareForwardRequest(req, isUDP); err != nil {
-		return nil, serveFailError(err)
+		return nil, errGate.serveFailError(err)
 	}
 
 	logger.Debug("forwarding request", dnsFields(req, f.fullDNSLogging)...)
 	resp, err = sender.SendRequest(ctx, req)
 	if err != nil {
-		return nil, serveFailError(err)
+		return nil, errGate.serveFailError(err)
 	}
 	logger.Debug("received response", dnsFields(resp, f.fullDNSLogging)...)
 
 	ipsToAllow, targetsToAllow, err := f.validateResponse(ri, resp, reqRes, udpUpstream)
 	if err != nil && errGate.stop(err) {
-		return resp, disallowedError(err)
+		return resp, errGate.disallowedError()
 	}
 
 	if udpUpstream {
@@ -605,7 +603,7 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	}
 
 	if err := f.prepareResponse(ri, req, resp, isUDP); err != nil {
-		return resp, serveFailError(err)
+		return resp, errGate.serveFailError(err)
 	}
 
 	// don't handle answers if the response is not success
@@ -614,7 +612,7 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	}
 
 	if err := f.handleAnswers(ipsToAllow, targetsToAllow, reqRes); err != nil {
-		return resp, serveFailError(err)
+		return resp, errGate.serveFailError(err)
 	}
 
 	return resp, f.finalError(errGate)
@@ -894,9 +892,8 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 				return ipsToAllow, targetsToAllow, errGate
 			}
 			if !answer.Addr.Is4() {
-				if errGate.stop(fmt.Errorf("IP address %s in A answer is not an IPv4 address", answer.Addr)) {
-					return ipsToAllow, targetsToAllow, errGate
-				}
+				errGate.add(fmt.Errorf("%w: IP address %s in A answer is not an IPv4 address", errMalformed, answer.Addr))
+				return ipsToAllow, targetsToAllow, errGate
 			}
 			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
 				if errGate.stop(fmt.Errorf("IP address in A answer: %w", err)) {
@@ -911,9 +908,8 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 				return ipsToAllow, targetsToAllow, errGate
 			}
 			if !answer.Addr.Is6() {
-				if errGate.stop(fmt.Errorf("IP address %s in AAAA answer is not an IPv6 address", answer.Addr)) {
-					return ipsToAllow, targetsToAllow, errGate
-				}
+				errGate.add(fmt.Errorf("%w: IP address %s in AAAA answer is not an IPv6 address", errMalformed, answer.Addr))
+				return ipsToAllow, targetsToAllow, errGate
 			}
 			if answer.Addr.Is4In6() {
 				if errGate.stop(fmt.Errorf("IP address %s in AAAA answer is an IPv4-mapped IPv6 address", answer.Addr)) {

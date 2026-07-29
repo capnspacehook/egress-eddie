@@ -61,6 +61,21 @@ func (e *errorGate) result() error {
 	return e
 }
 
+func (e *errorGate) disallowedError() *filterError {
+	return &filterError{
+		serveFail: false,
+		error:     e,
+	}
+}
+
+func (e *errorGate) serveFailError(err error) *filterError {
+	e.add(err)
+	return &filterError{
+		serveFail: true,
+		error:     e,
+	}
+}
+
 func (e *errorGate) empty() bool {
 	return len(e.errs) == 0
 }
@@ -72,18 +87,4 @@ type filterError struct {
 
 func (f filterError) Unwrap() error {
 	return f.error
-}
-
-func serveFailError(err error) filterError {
-	return filterError{
-		serveFail: true,
-		error:     err,
-	}
-}
-
-func disallowedError(err error) filterError {
-	return filterError{
-		serveFail: false,
-		error:     err,
-	}
 }
