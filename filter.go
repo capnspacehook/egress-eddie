@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/capnspacehook/egress-eddie/assert"
 	"github.com/capnspacehook/egress-eddie/resolve"
 	"github.com/capnspacehook/egress-eddie/timedcache"
 	"github.com/capnspacehook/egress-eddie/types"
@@ -537,6 +538,10 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 
 	defer func() {
 		if r := recover(); r != nil {
+			// don't return panics as errors in tests
+			if assert.Enabled {
+				panic(r)
+			}
 			err := fmt.Errorf("panic: %v", r)
 			retErr = errGate.serveFailError(err)
 		}

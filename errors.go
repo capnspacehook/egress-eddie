@@ -1,6 +1,10 @@
 package egresseddie
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/capnspacehook/egress-eddie/assert"
+)
 
 // errMalformed is returned when a DNS request or response is malformed
 // such that attempts to parse it would likely result in a panic.
@@ -34,6 +38,9 @@ func (e *errorGate) stop(err error) bool {
 	// if we're not in permissive mode we should always stop and return
 	// whatever error we encounter
 	if !e.permissive {
+		if assert.Enabled && !e.empty() {
+			panic("stop would discard errors in non-empty errorGate")
+		}
 		e.errs = []error{err}
 		return true
 	}
@@ -49,6 +56,12 @@ func (e *errorGate) stop(err error) bool {
 
 // add adds a single error; the error must not be another errorGate.
 func (e *errorGate) add(err error) {
+	if assert.Enabled {
+		if _, ok := errors.AsType[*errorGate](err); ok {
+			panic("add called with another errorGate")
+		}
+	}
+
 	e.errs = append(e.errs, err)
 }
 
@@ -62,6 +75,10 @@ func (e *errorGate) result() error {
 }
 
 func (e *errorGate) disallowedError() *filterError {
+	if assert.Enabled && e.empty() {
+		panic("disallowedError called on empty errorGate")
+	}
+
 	return &filterError{
 		serveFail: false,
 		error:     e,
