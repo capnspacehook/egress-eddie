@@ -57,6 +57,7 @@ allowedDomains = [
 	"gist.github.com",
 
 	"*.debian.org",
+	"_https._tcp.*.debian.org",
 
 	"twitter.com",
 ]
