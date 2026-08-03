@@ -128,7 +128,9 @@ func TestAnswerHandling(t *testing.T) {
 }
 
 func testAnswerHandling(t *rapid.T) {
-	me := NewMockEnforcer(zap.NewNop())
+	logger := newTestLogger(t)
+
+	me := NewMockEnforcer(logger)
 	sender := &MockSender{}
 
 	numSubFilters := rapid.IntRange(2, 5).Draw(t, "numSubFilters")
@@ -178,7 +180,7 @@ func testAnswerHandling(t *rapid.T) {
 	}
 	permissive := rapid.Bool().Draw(t, "permissive")
 
-	filters, err := CreateFilters(zap.NewNop(), config, permissive, false)
+	filters, err := CreateFilters(logger, config, permissive, false)
 	if err != nil {
 		t.Fatalf("creating filters: %v", err)
 	}
@@ -205,6 +207,11 @@ func testAnswerHandling(t *rapid.T) {
 	}
 
 	resp, respIPs := genResponse(t, req, subOpts)
+	if *testDebugLogging {
+		t.Logf("config:\n%s\n\nrequest:\n%s\n\nresponse:\n%s", config, req, resp)
+	}
+
+	t.Log("validating response with all subfilters")
 	combinedIPs, _, err := f.validateResponse(reqInfo, resp, combinedReqRes, false)
 	if err != nil && !strings.Contains(err.Error(), "domain name ") {
 		t.Fatalf("validating response: %v", err)
@@ -241,12 +248,14 @@ func testAnswerHandling(t *rapid.T) {
 		if err != nil && !strings.Contains(err.Error(), "domain name ") {
 			t.Fatalf("validating request: %v", err)
 		}
+		t.Logf("validating response with subfilter %d", i)
 		ips, _, err := f.validateResponse(reqInfo, resp, reqRes, false)
 		if err != nil && !strings.Contains(err.Error(), "domain name ") {
 			t.Fatalf("validating response: %v", err)
 		}
 
 		if permissive && len(ips) != len(combinedIPs) {
+			// all IPs must be allowed in permissive mode
 			t.Fatalf("permissive subfilter %d: allowed IPs doesn't match combined IPs: %d != %d", i, len(ips), len(combinedIPs))
 		} else if !permissive && len(ips) > len(combinedIPs) {
 			t.Fatalf("subfilter %d: more allowed IPs than combined IPs: %d > %d", i, len(ips), len(combinedIPs))

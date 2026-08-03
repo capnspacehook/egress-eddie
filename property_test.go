@@ -85,7 +85,7 @@ func FuzzFilterProperties(f *testing.F) {
 }
 
 func testFilterState(t *rapid.T) {
-	logger := createLogger(t)
+	logger := newTestLogger(t)
 
 	// The disallowed action is drawn per run as refuse or nxdomain (never
 	// drop), so a rejected exchange returns a concrete rcode instead of no
@@ -129,7 +129,7 @@ func testFilterState(t *rapid.T) {
 
 	// Build the filter but never start the DNS filters; requests are handed
 	// straight to handleRequest with a mock ResponseWriter.
-	filters, err := CreateFilters(logger, config, false, *debugLogging)
+	filters, err := CreateFilters(logger, config, false, *testDebugLogging)
 	if err != nil {
 		t.Fatalf("creating servers: %v", err)
 	}

@@ -83,6 +83,14 @@ func (c *Config) SetEnforcer(createEnforcer EnforcerCreator) {
 	c.enforcerCreator = createEnforcer
 }
 
+func (c *Config) String() string {
+	cb, err := toml.Marshal(c)
+	if err != nil {
+		return "<error marshalling config: " + err.Error() + ">"
+	}
+	return string(cb)
+}
+
 type FilterOptions struct {
 	Name       string `toml:"name,omitempty"`
 	ListenPort uint16 `toml:"listenPort,omitempty"`

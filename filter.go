@@ -646,11 +646,13 @@ type matchInfo struct {
 	ttl uint32
 }
 
-func addMatch[T comparable](a map[T]matchInfo, v T, mi matchInfo) {
+func addMatch[T comparable](logger *zap.Logger, a map[T]matchInfo, v T, mi matchInfo) {
 	if prev, ok := a[v]; ok {
 		mi.res = mi.res.or(prev.res)
 	}
 	a[v] = mi
+
+	logger.Debug("added match", zap.Any("value", v), zap.Uint64("matchRes", uint64(mi.res)))
 }
 
 func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchRes, error) {
@@ -851,6 +853,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			errGate.add(fmt.Errorf("%w: answer header is nil", errMalformed))
 			return ipsToAllow, targetsToAllow, errGate
 		}
+		f.logger.Debug("handling answer", zap.String("name", h.Name))
 
 		if h.Class != reqInfo.Class {
 			if errGate.stop(fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqInfo.Class))) {
@@ -864,24 +867,22 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			}
 		}
 
+		ownerName := PrepareDomainName(h.Name)
+		ownerRes, err := f.domainAllowed(ownerName, reqRes)
+		if err != nil {
+			if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
+				return ipsToAllow, targetsToAllow, errGate
+			}
+		}
 		// if the owner name is a target from a previously allowed RR
 		// it's safe to allow it
-		ownerRes := reqRes
-		mi, ok := targetsToAllow[PrepareDomainName(h.Name)]
-		if ok {
-			ownerRes = mi.res
-		} else {
-			var err error
-			ownerRes, err = f.domainAllowed(h.Name, reqRes)
-			if err != nil {
-				if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
-					return ipsToAllow, targetsToAllow, errGate
-				}
-			}
-			if !ownerRes.any() {
-				if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))) {
-					return ipsToAllow, targetsToAllow, errGate
-				}
+		if mi, ok := targetsToAllow[ownerName]; ok {
+			ownerRes = ownerRes.or(mi.res)
+			f.logger.Debug("using match result for allowed target", zap.String("name", h.Name), zap.Uint64("matchRes", uint64(ownerRes)))
+		}
+		if !ownerRes.any() {
+			if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))) {
+				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
 
@@ -905,7 +906,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 					return ipsToAllow, targetsToAllow, errGate
 				}
 			}
-			addMatch(ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
+			addMatch(f.logger, ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
 		case *dns.AAAA:
 			emptyTarget = true
 			if !answer.Addr.IsValid() {
@@ -926,7 +927,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 					return ipsToAllow, targetsToAllow, errGate
 				}
 			}
-			addMatch(ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
+			addMatch(f.logger, ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
 		case *dns.CNAME:
 			target = answer.Target
 		case *dns.SRV:
@@ -961,7 +962,7 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
-		addMatch(targetsToAllow, PrepareDomainName(target), matchInfo{targetRes, ttl})
+		addMatch(f.logger, targetsToAllow, PrepareDomainName(target), matchInfo{targetRes, ttl})
 	}
 
 	return ipsToAllow, targetsToAllow, errGate.result()

@@ -17,15 +17,15 @@ import (
 )
 
 var (
-	debugLogging = flag.Bool("debug-log", false, "enable debug logging in tests")
+	testDebugLogging = flag.Bool("debug-log", false, "enable debug logging in tests")
 
 	returnedRcodes = []uint16{dns.RcodeSuccess, dns.RcodeFormatError, dns.RcodeRefused, dns.RcodeServerFailure}
 )
 
-func createLogger(t rapid.TB) *zap.Logger {
+func newTestLogger(t rapid.TB) *zap.Logger {
 	t.Helper()
 
-	if !*debugLogging {
+	if !*testDebugLogging {
 		return zap.NewNop()
 	}
 
@@ -77,7 +77,7 @@ func FuzzHandler(f *testing.F) {
 		f.Add(reqBytes, respBytes, true, true)
 	}
 
-	logger := createLogger(f)
+	logger := newTestLogger(f)
 
 	me := NewMockEnforcer(logger)
 	sender := &MockSender{}
@@ -103,7 +103,7 @@ func FuzzHandler(f *testing.F) {
 		f.Fatalf("checking config: %v", err)
 	}
 
-	filters, err := CreateFilters(logger, config, false, *debugLogging)
+	filters, err := CreateFilters(logger, config, false, *testDebugLogging)
 	if err != nil {
 		f.Fatalf("creating servers: %v", err)
 	}
