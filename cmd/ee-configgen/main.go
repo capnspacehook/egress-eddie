@@ -590,7 +590,9 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 			continue
 		}
 		sf.AllowedDomains = mergeSorted(sf.AllowedDomains, domains)
-		sf.AllowedTargets = mergeSorted(sf.AllowedTargets, targets)
+		// an allowed domain subsumes a target entry of the same name, and
+		// checkConfig rejects a subfilter that specifies both
+		sf.AllowedTargets = removeNames(mergeSorted(sf.AllowedTargets, targets), domains)
 		ff.recordProvenance(provenance, targets)
 	}
 
@@ -772,6 +774,22 @@ func mergeSorted(existing, additions []string) []string {
 		if _, ok := set[a]; !ok {
 			set[a] = struct{}{}
 			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// removeNames returns names without any element of remove. A new slice is
+// allocated so the caller's backing array, which may be shared with the
+// existing config, is never written through.
+func removeNames(names, remove []string) []string {
+	if len(remove) == 0 {
+		return names
+	}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if !slices.Contains(remove, n) {
+			out = append(out, n)
 		}
 	}
 	return out
