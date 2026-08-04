@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -109,14 +108,14 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (*dn
 	}
 
 	// copy the response message to avoid callers causing races and
-	// set the ID and qname to match the request
+	// set the ID to match the request
 	respCopy := resp.Copy()
 	respCopy.ID = req.ID
 	// dns.Msg.Copy does a shallow copy, so we need to create new slices
-	respCopy.Question = slices.Clone(req.Question)
+	respCopy.Question = cloneRRs(resp.Question)
 	respCopy.Answer = cloneRRs(resp.Answer)
 	respCopy.Ns = cloneRRs(resp.Ns)
-	respCopy.Question[0].Header().Name = req.Question[0].Header().Name
+	respCopy.Data = nil
 
 	return respCopy, nil
 }
