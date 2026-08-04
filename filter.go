@@ -255,8 +255,6 @@ func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer Enforce
 			allowedIPv6Prefixes = append(allowedIPv6Prefixes, prefix)
 		}
 	}
-	allowedIPv4Prefixes = slices.Clip(allowedIPv4Prefixes)
-	allowedIPv6Prefixes = slices.Clip(allowedIPv6Prefixes)
 
 	var disallowedIPv4Prefixes []netip.Prefix
 	var disallowedIPv6Prefixes []netip.Prefix
@@ -1036,7 +1034,6 @@ func (f *Filter) matchName(name string, restrictRes, res nameMatchRes, target bo
 				break
 			}
 		}
-
 	}
 
 	return res
