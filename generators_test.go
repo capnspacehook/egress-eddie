@@ -75,14 +75,14 @@ func GenPrefixedDomainName() *rapid.Generator[PrefixedDomainName] {
 }
 
 func GenDomainName() *rapid.Generator[string] {
-	return genDomainName(genDomainMember)
+	return genDomainName(genDomainMember, len(domainMembers))
 }
 
 func GenLowerDomainName() *rapid.Generator[string] {
-	return genDomainName(genLowerDomainMember)
+	return genDomainName(genLowerDomainMember, len(lowerDomainMembers))
 }
 
-func genDomainName(nameGen *rapid.Generator[rune]) *rapid.Generator[string] {
+func genDomainName(nameGen *rapid.Generator[rune], nameGenLen int) *rapid.Generator[string] {
 	return rapid.Custom(func(t *rapid.T) string {
 		var sb strings.Builder
 
@@ -92,11 +92,10 @@ func genDomainName(nameGen *rapid.Generator[rune]) *rapid.Generator[string] {
 
 		for i := range numLabels {
 			labelLen := rapid.IntRange(1, maxLen).Draw(t, "labelLen")
-			for range labelLen {
-				sb.WriteRune(nameGen.Draw(t, "domainMember"))
-			}
+			lastLabel := i == numLabels-1
+			sb.WriteString(genLabel(nameGen, nameGenLen, labelLen, lastLabel).Draw(t, "domainMember"))
 
-			if i != numLabels-1 {
+			if !lastLabel {
 				sb.WriteByte('.')
 			}
 		}
@@ -106,12 +105,28 @@ func genDomainName(nameGen *rapid.Generator[rune]) *rapid.Generator[string] {
 }
 
 func GenLabel() *rapid.Generator[string] {
+	return genLabel(genDomainMember, len(domainMembers), -1, false)
+}
+
+func genLabel(nameGen *rapid.Generator[rune], nameGenLen, labelLen int, lastLabel bool) *rapid.Generator[string] {
 	return rapid.Custom(func(t *rapid.T) string {
 		var sb strings.Builder
+		if labelLen == -1 {
+			labelLen = rapid.IntRange(1, 62).Draw(t, "labelLen")
+		}
 
-		labelLen := rapid.IntRange(1, 62).Draw(t, "labelLen")
-		for range labelLen {
-			sb.WriteRune(genDomainMember.Draw(t, "domainMember"))
+		underscoreIdx := -1
+		for i := range labelLen {
+			if !lastLabel && i == 0 && labelLen > 1 && rapid.IntRange(0, nameGenLen).Draw(t, "underscore") == 0 {
+				sb.WriteByte('_')
+				underscoreIdx = i
+				continue
+			}
+			if i != 0 && underscoreIdx != i-1 && i != labelLen-1 && rapid.IntRange(0, nameGenLen).Draw(t, "dash") == 0 {
+				sb.WriteByte('-')
+				continue
+			}
+			sb.WriteRune(nameGen.Draw(t, "domainMember"))
 		}
 
 		return sb.String()

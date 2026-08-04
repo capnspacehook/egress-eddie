@@ -475,29 +475,67 @@ func checkPattern(pattern string) error {
 		return errors.New("pattern ends with a dot; fully qualified domain names are never given to glob matchers so this pattern will never match anything")
 	}
 
+	firstToken := true
+	termLevel := 0
 	l := lexer.NewLexer(pattern)
 	for {
 		token := l.Next()
+		skip := false
+
 		switch token.Type {
 		case lexer.EOF:
 			return nil
 		case lexer.Error:
 			return errors.New(token.Raw)
+		case lexer.CharClassOpen:
+			fallthrough
+		case lexer.TermsOpen:
+			termLevel++
+			skip = true
+		case lexer.CharClassClose:
+			fallthrough
+		case lexer.TermsClose:
+			termLevel--
+			if termLevel == 0 {
+				firstToken = false
+			}
+			skip = true
+		case lexer.Any:
+			fallthrough
+		case lexer.Super:
+			fallthrough
+		case lexer.Single:
+			fallthrough
+		case lexer.Not:
+			fallthrough
+		case lexer.Separator:
+			fallthrough
+		case lexer.RangeBetween:
+			skip = true
+		default:
+			// check other token types below
+		}
+		if skip {
+			continue
+		}
+
+		for _, r := range token.Raw {
+			if r >= 'A' && r <= 'Z' {
+				return fmt.Errorf("pattern contains uppercase character %c, only lowercase characters are allowed in patterns to allow for case-insensitive matching", r)
+			}
+
+			if !validDomainRune(r) && (!firstToken || r != '_') {
+				return fmt.Errorf("pattern contains illegal character %c", r)
+			}
+		}
+
+		switch token.Type {
 		case lexer.RangeLow:
 			fallthrough
 		case lexer.RangeHigh:
 			fallthrough
 		case lexer.Text:
-			for _, r := range token.Raw {
-				if r >= 'A' && r <= 'Z' {
-					return fmt.Errorf("pattern contains uppercase character %c, only lowercase characters are allowed in patterns to allow for case-insensitive matching", r)
-				}
-				// TODO: only allow underscores as the first character
-				// of a label
-				if !validDomainRune(r) && r != '_' {
-					return fmt.Errorf("pattern contains illegal character %c", r)
-				}
-			}
+			firstToken = false
 		default:
 			// ignore other token types
 		}

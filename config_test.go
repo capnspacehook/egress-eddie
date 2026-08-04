@@ -2,9 +2,11 @@ package egresseddie
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/capnspacehook/glob"
 	"pgregory.net/rapid"
 )
 
@@ -172,4 +174,59 @@ func checkConfigProperties(t *rapid.T, config *Config) {
 			}
 		}
 	}
+}
+
+// no wildcard tokens are included so that matching a '_' has to be
+// explicit
+var patternMembers = append(lowerDomainMembers, '.', '-', '_', '{', '}', ',', '[', ']', '\\')
+
+func TestCheckPattern(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, func(t *rapid.T) {
+		var sb strings.Builder
+		for range rapid.IntRange(8, 64).Draw(t, "numChars") {
+			r := rapid.SampledFrom(patternMembers).Draw(t, "patternChar")
+			sb.WriteRune(r)
+		}
+		pattern := sb.String()
+		t.Logf("pattern: %s", pattern)
+
+		matcher, err := glob.Compile(pattern, '.')
+		if err != nil {
+			return
+		}
+		err = checkPattern(pattern)
+		if err != nil && ValidDomainName(pattern) == nil {
+			t.Fatalf("checkPattern returned error but ValidDomainName returned nil: %v", err)
+		}
+
+		for range 10 {
+			domain := GenLowerDomainName().Draw(t, "domain")
+			if len(domain) == 1 {
+				continue
+			}
+
+			// insert an underscore in the domain name where it would
+			// likely make the domain name invalid
+			underscoreIdx := rapid.IntRange(0, len(domain)-1).Draw(t, "underscoreIdx")
+			switch domain[underscoreIdx] {
+			case '_':
+				// can only be the first character of a label with a
+				// size greater than 1, so add an underscore to the
+				// next character
+				underscoreIdx++
+			case '.':
+				// place an underscore as the last character of the
+				// label which is always invalid
+				underscoreIdx--
+			default:
+			}
+			domain = domain[:underscoreIdx+1] + "_" + domain[underscoreIdx:]
+
+			if matcher.Match(domain) {
+				t.Fatalf("invalid domain %q matched", domain)
+			}
+		}
+	})
 }

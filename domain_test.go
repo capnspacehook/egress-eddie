@@ -47,7 +47,7 @@ func TestValidDomainName(t *testing.T) {
 		{
 			name:       "underscore then dash label",
 			domainName: "_-domain.com",
-			err:        "label starts with a dash",
+			err:        "label has a dash after an underscore",
 		},
 		{
 			name:       "with underscore prefix label as last label",

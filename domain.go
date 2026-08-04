@@ -26,8 +26,12 @@ func ValidDomainName(dn string) error {
 	for _, r := range dn {
 		labelLen++
 
-		if (labelLen == 1 || (labelLen == 2 && underscorePrefixed)) && r == '-' {
-			return errors.New("label starts with a dash")
+		if r == '-' {
+			if labelLen == 1 {
+				return errors.New("label starts with a dash")
+			} else if labelLen == 2 && underscorePrefixed {
+				return errors.New("label has a dash after an underscore")
+			}
 		} else if labelLen == 1 && r == '_' {
 			lastRune = r
 			underscorePrefixed = true
