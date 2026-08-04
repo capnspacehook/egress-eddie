@@ -86,6 +86,8 @@ type subFilter struct {
 
 	subEnforcer SubEnforcer
 
+	// allowedTargets is a list of domains that were allowed by AllowedTargets
+	// and should be allowed to be in request and response question names.
 	allowedTargets *timedcache.TimedCache[string, struct{}]
 }
 
@@ -253,9 +255,11 @@ func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer Enforce
 			allowedIPv6Prefixes = append(allowedIPv6Prefixes, prefix)
 		}
 	}
+	allowedIPv4Prefixes = slices.Clip(allowedIPv4Prefixes)
+	allowedIPv6Prefixes = slices.Clip(allowedIPv6Prefixes)
 
-	disallowedIPv4Prefixes := slices.Clone(ssrf.IPv4DeniedPrefixes)
-	disallowedIPv6Prefixes := slices.Clone(ssrf.IPv6DeniedPrefixes)
+	var disallowedIPv4Prefixes []netip.Prefix
+	var disallowedIPv6Prefixes []netip.Prefix
 	for _, prefix := range opts.DisallowedAnswerCIDRs {
 		if prefix.Addr().Is4() {
 			disallowedIPv4Prefixes = append(disallowedIPv4Prefixes, prefix)
@@ -263,6 +267,8 @@ func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer Enforce
 			disallowedIPv6Prefixes = append(disallowedIPv6Prefixes, prefix)
 		}
 	}
+	disallowedIPv4Prefixes = slices.Clip(disallowedIPv4Prefixes)
+	disallowedIPv6Prefixes = slices.Clip(disallowedIPv6Prefixes)
 
 	f.addrChecker = ssrf.New(
 		ssrf.WithAllowedV4Prefixes(allowedIPv4Prefixes...),
@@ -942,8 +948,8 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			// allowed RR type that we don't check
 		}
 
-		ttl := f.clampTTL(a.Header().TTL)
-		a.Header().TTL = ttl
+		ttl := f.clampTTL(h.TTL)
+		h.TTL = ttl
 
 		if emptyTarget || target == "." {
 			continue
@@ -1015,7 +1021,7 @@ func (f *Filter) matchName(name string, restrictRes, res nameMatchRes, target bo
 			continue
 		}
 
-		if sf.opts.AllowAllDomains {
+		if sf.opts.AllowAllDomains || (!target && sf.allowedTargets.Exists(name)) {
 			res.set(i)
 			continue
 		}
@@ -1027,12 +1033,10 @@ func (f *Filter) matchName(name string, restrictRes, res nameMatchRes, target bo
 		for _, matcher := range matchers {
 			if matcher.Match(name) {
 				res.set(i)
+				break
 			}
 		}
 
-		if !target && sf.allowedTargets.Exists(name) {
-			res.set(i)
-		}
 	}
 
 	return res
