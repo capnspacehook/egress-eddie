@@ -109,16 +109,18 @@ func testFilterState(t *rapid.T) {
 			Name: "prop",
 			// listenPort must be non-zero to pass checkConfig; the servers are
 			// never started so nothing is bound.
-			ListenPort:       53,
-			MinTTL:           new(time.Duration(minTTL) * time.Second),
-			MaxTTL:           new(time.Duration(maxTTL) * time.Second),
-			DisallowedAction: actionString(action),
+			ListenPort: 53,
+			Options: Options{
+				MinTTL:                new(time.Duration(minTTL) * time.Second),
+				MaxTTL:                new(time.Duration(maxTTL) * time.Second),
+				DisallowedAction:      actionString(action),
+				AllowedAnswerCIDRs:    allowedCIDRs,
+				DisallowedAnswerCIDRs: disallowedCIDRs,
+			},
 			SubFilterOptions: SubFilterOptions{
 				AllowedDomains: []string{allowedDomain, allowedServiceDomain},
 				AllowedTargets: []string{allowedTarget, allowedServiceTarget},
 			},
-			AllowedAnswerCIDRs:    allowedCIDRs,
-			DisallowedAnswerCIDRs: disallowedCIDRs,
 		}},
 		sender:          sender,
 		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },

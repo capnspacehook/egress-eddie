@@ -14,6 +14,7 @@ func generateConfig() *rapid.Generator[Config] {
 	return rapid.Custom(func(t *rapid.T) Config {
 		config := Config{
 			TableName: rapid.StringN(1, 16, 16).Draw(t, "tableName"),
+			Options:   generateOptions().Draw(t, "global"),
 		}
 
 		upstream := rapid.SampledFrom([]string{"standard", "DoT", "DoH"}).Draw(t, "upstreamTransport")
@@ -53,29 +54,7 @@ func generateConfig() *rapid.Generator[Config] {
 			f := FilterOptions{
 				Name:       rapid.StringN(1, 16, 16).Draw(t, "filterName"),
 				ListenPort: rapid.Uint16Range(0, 100).Draw(t, "dnsQueue"),
-			}
-			f.MaxInFlightRequests = rapid.Ptr(rapid.Uint(), true).Draw(t, "maxInFlightReqs")
-			f.MaxTCPConnections = rapid.Ptr(rapid.Uint(), true).Draw(t, "maxTCPConns")
-			f.MinTTL = genDurationPtr.Draw(t, "minTTL")
-			f.MaxTTL = genDurationPtr.Draw(t, "maxTTL")
-
-			numAllowedCIDRs := rapid.IntRange(0, 5).Draw(t, "numAllowedCIDRs")
-			f.AllowedAnswerCIDRs = make([]netip.Prefix, numAllowedCIDRs)
-			for j := range numAllowedCIDRs {
-				if rapid.Bool().Draw(t, "ipv6") {
-					f.AllowedAnswerCIDRs[j] = GenIPv6Prefix().Draw(t, "allowedCIDR")
-				} else {
-					f.AllowedAnswerCIDRs[j] = GenIPv4Prefix().Draw(t, "allowedCIDR")
-				}
-			}
-			numDisallowedCIDRs := rapid.IntRange(0, 5).Draw(t, "numDisallowedCIDRs")
-			f.DisallowedAnswerCIDRs = make([]netip.Prefix, numDisallowedCIDRs)
-			for j := range numDisallowedCIDRs {
-				if rapid.Bool().Draw(t, "ipv6") {
-					f.DisallowedAnswerCIDRs[j] = GenIPv6Prefix().Draw(t, "disallowedCIDR")
-				} else {
-					f.DisallowedAnswerCIDRs[j] = GenIPv4Prefix().Draw(t, "disallowedCIDR")
-				}
+				Options:    generateOptions().Draw(t, "options"),
 			}
 
 			numSubFilters := rapid.IntRange(1, 5).Draw(t, "numSubFilters")
@@ -103,6 +82,36 @@ func generateConfig() *rapid.Generator[Config] {
 		}
 
 		return config
+	})
+}
+
+func generateOptions() *rapid.Generator[Options] {
+	return rapid.Custom(func(t *rapid.T) (opts Options) {
+		opts.MaxInFlightRequests = rapid.Ptr(rapid.Uint(), true).Draw(t, "maxInFlightReqs")
+		opts.MaxTCPConnections = rapid.Ptr(rapid.Uint(), true).Draw(t, "maxTCPConns")
+		opts.MinTTL = genDurationPtr.Draw(t, "minTTL")
+		opts.MaxTTL = genDurationPtr.Draw(t, "maxTTL")
+
+		numAllowedCIDRs := rapid.IntRange(0, 5).Draw(t, "numAllowedCIDRs")
+		opts.AllowedAnswerCIDRs = make([]netip.Prefix, numAllowedCIDRs)
+		for j := range numAllowedCIDRs {
+			if rapid.Bool().Draw(t, "ipv6") {
+				opts.AllowedAnswerCIDRs[j] = GenIPv6Prefix().Draw(t, "allowedCIDR")
+			} else {
+				opts.AllowedAnswerCIDRs[j] = GenIPv4Prefix().Draw(t, "allowedCIDR")
+			}
+		}
+		numDisallowedCIDRs := rapid.IntRange(0, 5).Draw(t, "numDisallowedCIDRs")
+		opts.DisallowedAnswerCIDRs = make([]netip.Prefix, numDisallowedCIDRs)
+		for j := range numDisallowedCIDRs {
+			if rapid.Bool().Draw(t, "ipv6") {
+				opts.DisallowedAnswerCIDRs[j] = GenIPv6Prefix().Draw(t, "disallowedCIDR")
+			} else {
+				opts.DisallowedAnswerCIDRs[j] = GenIPv4Prefix().Draw(t, "disallowedCIDR")
+			}
+		}
+
+		return opts
 	})
 }
 

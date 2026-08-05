@@ -160,15 +160,17 @@ func testAnswerHandling(t *rapid.T) {
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
-			Name:             "test",
-			ListenPort:       53, // unused but set to satisfy checkConfig
-			MinTTL:           new(30 * time.Second),
-			MaxTTL:           new(24 * time.Hour),
-			DisallowedAction: "refusedRcode",
-			// allow all IP addresses in answers
-			AllowedAnswerCIDRs: []netip.Prefix{
-				netip.MustParsePrefix("0.0.0.0/0"),
-				netip.MustParsePrefix("::/0"),
+			Name:       "test",
+			ListenPort: 53, // unused but set to satisfy checkConfig
+			Options: Options{
+				MinTTL:           new(30 * time.Second),
+				MaxTTL:           new(24 * time.Hour),
+				DisallowedAction: "refusedRcode",
+				// allow all IP addresses in answers
+				AllowedAnswerCIDRs: []netip.Prefix{
+					netip.MustParsePrefix("0.0.0.0/0"),
+					netip.MustParsePrefix("::/0"),
+				},
 			},
 			SubFilters: subOpts,
 		}},
@@ -561,11 +563,13 @@ func newFilter(t *testing.T, permissive bool) (*Filter, *MockEnforcer, *MockSend
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
-			Name:             "permissive",
-			ListenPort:       53, // unused but set to satisfy checkConfig
-			MinTTL:           new(30 * time.Second),
-			MaxTTL:           new(24 * time.Hour),
-			DisallowedAction: "refusedRcode",
+			Name:       "permissive",
+			ListenPort: 53, // unused but set to satisfy checkConfig
+			Options: Options{
+				MinTTL:           new(30 * time.Second),
+				MaxTTL:           new(24 * time.Hour),
+				DisallowedAction: "refusedRcode",
+			},
 			SubFilterOptions: SubFilterOptions{
 				AllowedDomains: []string{allowedDomain},
 				AllowedTargets: []string{allowedTarget},

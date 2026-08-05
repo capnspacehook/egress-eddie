@@ -62,6 +62,8 @@ type Config struct {
 	// won't be set.
 	MaxUpstreamRequests *uint `toml:"maxUpstreamRequests,omitempty"`
 
+	Options `toml:"global,omitempty"`
+
 	Filters []FilterOptions `toml:"filters,omitempty"`
 
 	// sender allows the DNS client used to send requests to upstream
@@ -75,26 +77,7 @@ type Config struct {
 
 type EnforcerCreator func(name string, logger *zap.Logger) Enforcer
 
-func (c *Config) SetSender(sender resolve.DNSSender) {
-	c.sender = sender
-}
-
-func (c *Config) SetEnforcer(createEnforcer EnforcerCreator) {
-	c.enforcerCreator = createEnforcer
-}
-
-func (c *Config) String() string {
-	cb, err := toml.Marshal(c)
-	if err != nil {
-		return "<error marshalling config: " + err.Error() + ">"
-	}
-	return string(cb)
-}
-
-type FilterOptions struct {
-	Name       string `toml:"name,omitempty"`
-	ListenPort uint16 `toml:"listenPort,omitempty"`
-
+type Options struct {
 	// MaxInFlightRequests is the maximum number of forwarded requests
 	// to upstream resolvers that can be in-flight at once.
 	//
@@ -129,6 +112,13 @@ type FilterOptions struct {
 	// DisallowedAnswerCIDRs is a list of IPv4/IPv6 CIDRs that are not
 	// allowed to be in A/AAAA answers.
 	DisallowedAnswerCIDRs []netip.Prefix `toml:"disallowedAnswerCIDRs,omitempty"`
+}
+
+type FilterOptions struct {
+	Name       string `toml:"name,omitempty"`
+	ListenPort uint16 `toml:"listenPort,omitempty"`
+
+	Options
 
 	SubFilterOptions
 
@@ -168,6 +158,46 @@ const (
 	refuseRcode
 	nxdomainRcode
 )
+
+func (c *Config) SetSender(sender resolve.DNSSender) {
+	c.sender = sender
+}
+
+func (c *Config) SetEnforcer(createEnforcer EnforcerCreator) {
+	c.enforcerCreator = createEnforcer
+}
+
+func (c *Config) String() string {
+	cb, err := toml.Marshal(c)
+	if err != nil {
+		return "<error marshalling config: " + err.Error() + ">"
+	}
+	return string(cb)
+}
+
+func (o *Options) setGlobalDefaults(global Options) {
+	if o.MaxInFlightRequests == nil {
+		o.MaxInFlightRequests = global.MaxInFlightRequests
+	}
+	if o.MaxTCPConnections == nil {
+		o.MaxTCPConnections = global.MaxTCPConnections
+	}
+	if o.MinTTL == nil {
+		o.MinTTL = global.MinTTL
+	}
+	if o.MaxTTL == nil {
+		o.MaxTTL = global.MaxTTL
+	}
+	if o.DisallowedAction == "" {
+		o.DisallowedAction = global.DisallowedAction
+	}
+	if len(o.AllowedAnswerCIDRs) == 0 {
+		o.AllowedAnswerCIDRs = global.AllowedAnswerCIDRs
+	}
+	if len(o.DisallowedAnswerCIDRs) == 0 {
+		o.DisallowedAnswerCIDRs = global.DisallowedAnswerCIDRs
+	}
+}
 
 func ParseConfig(confPath string) (*Config, error) {
 	data, err := os.ReadFile(confPath)
@@ -267,6 +297,10 @@ func checkConfig(config *Config) error {
 		config.MaxUpstreamRequests = new(defaultUpstreamRequests)
 	}
 
+	if err := checkOptions(&config.Options); err != nil {
+		return fmt.Errorf(`global: %w`, err)
+	}
+
 	var (
 		filterNames = make(map[string]int, len(config.Filters))
 		filterPorts = make(map[uint16]string)
@@ -289,35 +323,9 @@ func checkConfig(config *Config) error {
 			return fmt.Errorf(`filter %q: "listenPort" %d is already used by filter %q`, filterOpt.Name, filterOpt.ListenPort, name)
 		}
 
-		if filterOpt.MaxInFlightRequests == nil {
-			filterOpt.MaxInFlightRequests = new(defaultInFlightRequests)
-		}
-		if filterOpt.MaxTCPConnections == nil {
-			filterOpt.MaxTCPConnections = new(defaultTCPConns)
-		}
-
-		if filterOpt.MinTTL == nil || *filterOpt.MinTTL == 0 {
-			filterOpt.MinTTL = new(defaultMinTTL)
-		} else {
-			if *filterOpt.MinTTL < 0 {
-				return fmt.Errorf(`filter %q: "minTTL" must be a positive duration`, filterOpt.Name)
-			}
-			if *filterOpt.MinTTL < time.Second {
-				return fmt.Errorf(`filter %q: "minTTL" must be at least 1 second`, filterOpt.Name)
-			}
-		}
-		if filterOpt.MaxTTL == nil || *filterOpt.MaxTTL == 0 {
-			filterOpt.MaxTTL = new(defaultMaxTTL)
-		} else {
-			if *filterOpt.MaxTTL < 0 {
-				return fmt.Errorf(`filter %q: "maxTTL" must be a positive duration`, filterOpt.Name)
-			}
-			if *filterOpt.MaxTTL < time.Second {
-				return fmt.Errorf(`filter %q: "maxTTL" must be at least 1 second`, filterOpt.Name)
-			}
-		}
-		if *filterOpt.MinTTL > *filterOpt.MaxTTL {
-			return fmt.Errorf(`filter %q: "minTTL" must be less than or equal to "maxTTL"`, filterOpt.Name)
+		filterOpt.Options.setGlobalDefaults(config.Options)
+		if err := checkOptions(&filterOpt.Options); err != nil {
+			return fmt.Errorf(`filter %q: %w`, filterOpt.Name, err)
 		}
 
 		filterOpt.minTTLSecs = uint32(*filterOpt.MinTTL / time.Second)
@@ -332,27 +340,7 @@ func checkConfig(config *Config) error {
 			case "nxdomainrcode":
 				filterOpt.action = nxdomainRcode
 			default:
-				return fmt.Errorf(`filter %q: valid values for "disallowedAction" are "drop", "refusedRcode", or "nxdomainRcode"`, filterOpt.Name)
-			}
-		}
-
-		for j, cidr := range filterOpt.AllowedAnswerCIDRs {
-			if containsAfter(filterOpt.AllowedAnswerCIDRs, cidr, j) {
-				return fmt.Errorf("filter %q: allowed answer CIDR %s is specified more than once", filterOpt.Name, cidr)
-			}
-		}
-		for j, cidr := range filterOpt.DisallowedAnswerCIDRs {
-			for _, allowedCIDR := range filterOpt.AllowedAnswerCIDRs {
-				if allowedCIDR == cidr {
-					return fmt.Errorf("filter %q: allowed and disallowed answer CIDRs %s are the same", filterOpt.Name, cidr)
-				}
-				if allowedCIDR.Contains(cidr.Addr()) {
-					return fmt.Errorf("filter %q: disallowed answer CIDR %s overlaps with allowed answer CIDR %s", filterOpt.Name, cidr, allowedCIDR)
-				}
-			}
-
-			if containsAfter(filterOpt.DisallowedAnswerCIDRs, cidr, j) {
-				return fmt.Errorf("filter %q: disallowed answer CIDR %s is specified more than once", filterOpt.Name, cidr)
+				panic("internal error: invalid disallowed action")
 			}
 		}
 
@@ -444,6 +432,71 @@ func checkConfig(config *Config) error {
 		filterNames[filterOpt.Name] = i
 		filterPorts[filterOpt.ListenPort] = filterOpt.Name
 		config.Filters[i] = filterOpt
+	}
+
+	return nil
+}
+
+func checkOptions(opts *Options) error {
+	if opts.MaxInFlightRequests == nil {
+		opts.MaxInFlightRequests = new(defaultInFlightRequests)
+	}
+	if opts.MaxTCPConnections == nil {
+		opts.MaxTCPConnections = new(defaultTCPConns)
+	}
+
+	if opts.MinTTL == nil || *opts.MinTTL == 0 {
+		opts.MinTTL = new(defaultMinTTL)
+	} else {
+		if *opts.MinTTL < 0 {
+			return errors.New(`"minTTL" must be a positive duration`)
+		}
+		if *opts.MinTTL < time.Second {
+			return errors.New(`"minTTL" must be at least 1 second`)
+		}
+	}
+	if opts.MaxTTL == nil || *opts.MaxTTL == 0 {
+		opts.MaxTTL = new(defaultMaxTTL)
+	} else {
+		if *opts.MaxTTL < 0 {
+			return errors.New(`"maxTTL" must be a positive duration`)
+		}
+		if *opts.MaxTTL < time.Second {
+			return errors.New(`"maxTTL" must be at least 1 second`)
+		}
+	}
+	if *opts.MinTTL > *opts.MaxTTL {
+		return errors.New(`"minTTL" must be less than or equal to "maxTTL"`)
+	}
+
+	if opts.DisallowedAction != "" {
+		switch strings.ToLower(opts.DisallowedAction) {
+		case "drop":
+		case "refusedrcode":
+		case "nxdomainrcode":
+		default:
+			return errors.New(`valid values for "disallowedAction" are "drop", "refusedRcode", or "nxdomainRcode"`)
+		}
+	}
+
+	for j, cidr := range opts.AllowedAnswerCIDRs {
+		if containsAfter(opts.AllowedAnswerCIDRs, cidr, j) {
+			return fmt.Errorf("allowed answer CIDR %s is specified more than once", cidr)
+		}
+	}
+	for j, cidr := range opts.DisallowedAnswerCIDRs {
+		for _, allowedCIDR := range opts.AllowedAnswerCIDRs {
+			if allowedCIDR == cidr {
+				return fmt.Errorf("allowed and disallowed answer CIDRs %s are the same", cidr)
+			}
+			if allowedCIDR.Contains(cidr.Addr()) {
+				return fmt.Errorf("disallowed answer CIDR %s overlaps with allowed answer CIDR %s", cidr, allowedCIDR)
+			}
+		}
+
+		if containsAfter(opts.DisallowedAnswerCIDRs, cidr, j) {
+			return fmt.Errorf("disallowed answer CIDR %s is specified more than once", cidr)
+		}
 	}
 
 	return nil

@@ -261,9 +261,11 @@ func GenFilterOptions(i int, bootstrap bool) *rapid.Generator[egresseddie.Filter
 		opts := egresseddie.FilterOptions{
 			Name:       fmt.Sprintf("filter-%d", i),
 			ListenPort: uint16(5300 + i),
-			// The action only decides what a blocked client is told, which
-			// the replay reads as "not allowed" either way.
-			DisallowedAction: rapid.SampledFrom([]string{"drop", "refusedRcode", "nxdomainRcode"}).Draw(t, "action"),
+			Options: egresseddie.Options{
+				// The action only decides what a blocked client is told, which
+				// the replay reads as "not allowed" either way.
+				DisallowedAction: rapid.SampledFrom([]string{"drop", "refusedRcode", "nxdomainRcode"}).Draw(t, "action"),
+			},
 			SubFilterOptions: egresseddie.SubFilterOptions{
 				AllowedDomains: []string{"unqueried.test"},
 			},
@@ -802,9 +804,11 @@ func TestPrefixLabelsNotStripped(t *testing.T) {
 
 		s := &scenario{
 			filters: []egresseddie.FilterOptions{{
-				Name:             "filter-0",
-				ListenPort:       5301,
-				DisallowedAction: "drop",
+				Name:       "filter-0",
+				ListenPort: 5301,
+				Options: egresseddie.Options{
+					DisallowedAction: "drop",
+				},
 				// A bootstrap allowlist nothing queries, so name is blocked and
 				// has to be learned from the logs.
 				SubFilterOptions: egresseddie.SubFilterOptions{
