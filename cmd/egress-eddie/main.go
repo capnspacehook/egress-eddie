@@ -55,7 +55,7 @@ func main() {
 	logFullDNSPackets := flag.Bool("f", false, "enable full DNS packet logging")
 	logPath := flag.String("l", "stdout", "path to log to")
 	permissiveMode := flag.Bool("insecure-permissive", false, "enable permissive mode: all traffic will be allowed and packet decisions will be logged only")
-	validateConfig := flag.Bool("t", false, "validate the config and exit")
+	startupChecks := flag.Bool("s", false, "validate the config, create required or validate existing nftables objects and exit")
 	printVersion := flag.Bool("version", false, "print version and build information and exit")
 	flag.Parse()
 
@@ -69,7 +69,7 @@ func main() {
 		os.Exit(0)
 	}
 
-	logger := buildLogger(*logPath, *debugLogs, *validateConfig)
+	logger := buildLogger(*logPath, *debugLogs, *startupChecks)
 
 	var versionFields []zap.Field
 	versionFields = append(versionFields, zap.String("version", version))
@@ -81,19 +81,26 @@ func main() {
 			logger.Fatal("this binary was built with cgo and will not function as intended; rebuild with cgo disabled")
 		}
 	}
-	logger.Info("starting Egress Eddie", versionFields...)
 
 	config, err := egresseddie.ParseConfig(*configPath)
-	if *validateConfig {
+	if *startupChecks {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error parsing config: %v\n", err)
 			os.Exit(1)
 		}
+
+		if err := egresseddie.InitNftables(config); err != nil {
+			fmt.Fprintf(os.Stderr, "error initializing nftables: %v\n", err)
+			os.Exit(1)
+		}
+
 		os.Exit(0)
 	}
 	if err != nil {
 		logger.Fatal("parsing config", zap.Error(err))
 	}
+
+	logger.Info("starting Egress Eddie", versionFields...)
 
 	// Preload the system root certs if DoH is enabled so we don't have
 	// to allow reading these files in the landlock rules.
@@ -177,8 +184,8 @@ func main() {
 	}
 }
 
-func buildLogger(logPath string, debugLogs, validateConfig bool) *zap.Logger {
-	if validateConfig {
+func buildLogger(logPath string, debugLogs, startupChecks bool) *zap.Logger {
+	if startupChecks {
 		return zap.NewNop()
 	}
 

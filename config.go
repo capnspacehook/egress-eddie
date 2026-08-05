@@ -28,6 +28,9 @@ const (
 
 	defaultMinTTL = 30 * time.Second
 	defaultMaxTTL = 24 * time.Hour
+
+	// the kernel checks 128 - 1, and nftables appends a null byte
+	NF_LOG_PREFIXLEN = 128 - 2
 )
 
 type Config struct {
@@ -370,6 +373,9 @@ func checkConfig(config *Config) error {
 				}
 			}
 			setName := createSetName(filterOpt.Name, subFilterOpt.Name)
+			if len(setName)+logPrefixLen > NF_LOG_PREFIXLEN {
+				return fmt.Errorf(`filter %q: combined set name %q is too long, max length is %d`, filterOpt.Name, setName, NF_LOG_PREFIXLEN-logPrefixLen)
+			}
 			if fName, ok := setNames[setName]; ok {
 				return fmt.Errorf(`filter %q: set name %q is already in use by filter %q`, filterOpt.Name, setName, fName)
 			}

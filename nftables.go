@@ -1,14 +1,23 @@
 package egresseddie
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/google/nftables"
+	"github.com/google/nftables/expr"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	logPrefix    = "drop from filter %s: "
+	logPrefixLen = len(logPrefix) - 2 // subtract the '%s'
 )
 
 type nftEnforcer struct {
@@ -28,6 +37,97 @@ type nftSubEnforcer struct {
 type nftConn struct {
 	nft    *nftables.Conn
 	logger *zap.Logger
+}
+
+func InitNftables(config *Config) error {
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("creating nftables connection: %w", err)
+	}
+
+	table, err := findOrCreateTable(nft, config.TableName)
+	if err != nil {
+		return err
+	}
+	if err := createPortSet(config, nft, table); err != nil {
+		return err
+	}
+
+	for _, filter := range config.Filters {
+		for _, subFilter := range filter.SubFilters {
+			name := createSetName(filter.Name, subFilter.Name)
+			_, err = findOrCreateSet(table, name, false)
+			if err != nil {
+				return err
+			}
+			_, err = findOrCreateSet(table, name, true)
+			if err != nil {
+				return err
+			}
+			if err := createNFTChain(table, name); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func findOrCreateTable(nft *nftables.Conn, name string) (*nftables.Table, error) {
+	table, err := nft.ListTableOfFamily(name, nftables.TableFamilyINet)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			table = nft.AddTable(&nftables.Table{
+				Name:   name,
+				Family: nftables.TableFamilyINet,
+			})
+			if err := nft.Flush(); err != nil {
+				return nil, fmt.Errorf("creating table %q: %w", name, err)
+			}
+			return table, nil
+		}
+		return nil, fmt.Errorf("finding nftables inet table %q: %w", name, err)
+	}
+
+	return table, nil
+}
+
+func createPortSet(config *Config, nft *nftables.Conn, table *nftables.Table) error {
+	elems := make([]nftables.SetElement, 0, len(config.Filters))
+	for _, opt := range config.Filters {
+		elems = append(elems, nftables.SetElement{
+			Key: binary.BigEndian.AppendUint16(nil, opt.ListenPort),
+		})
+	}
+
+	set, err := nft.GetSetByName(table, listPortSetName)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			set = &nftables.Set{
+				Name:    listPortSetName,
+				Table:   table,
+				KeyType: nftables.TypeInetService,
+			}
+			if err := nft.AddSet(set, elems); err != nil {
+				return fmt.Errorf("creating elements for listen port set %q: %w", listPortSetName, err)
+			}
+		} else {
+			return fmt.Errorf("getting listen port set %q: %w", listPortSetName, err)
+		}
+	} else {
+		// remove existing elements from set if it exists to prevent
+		// stale ports from a previous config from sticking around
+		nft.FlushSet(set)
+		if err := nft.SetAddElements(set, elems); err != nil {
+			return fmt.Errorf("creating elements for listen port set %q: %w", listPortSetName, err)
+		}
+	}
+
+	if err := nft.Flush(); err != nil {
+		return fmt.Errorf("adding elements to listen port set %q: %w", listPortSetName, err)
+	}
+
+	return nil
 }
 
 func findOrCreateSet(table *nftables.Table, name string, ipv6 bool) (*nftables.Set, error) {
@@ -100,6 +200,126 @@ func newNFTSets(table *nftables.Table, name string) (*nftables.Set, *nftables.Se
 	}
 
 	return setV4, setV6, nil
+}
+
+func createNFTChain(table *nftables.Table, name string) error {
+	nft, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("creating nftables connection: %w", err)
+	}
+
+	chainName := "filter_" + name
+	chain, err := nft.ListChain(table, chainName)
+	if err != nil {
+		// TODO: use errors.Is when upstream wraps errors
+		if strings.HasSuffix(err.Error(), "no such file or directory") {
+			chain = &nftables.Chain{
+				Name:  chainName,
+				Table: table,
+			}
+			nft.AddChain(chain)
+		} else {
+			return fmt.Errorf("getting chain %q: %w", chainName, err)
+		}
+	} else {
+		nft.FlushChain(chain)
+	}
+
+	nft.AddRule(newNFTAcceptRule(table, chain, name, false))
+	nft.AddRule(newNFTAcceptRule(table, chain, name, true))
+	nft.AddRule(newNFTLogDropRule(table, chain, name))
+
+	if err := nft.Flush(); err != nil {
+		return fmt.Errorf("recreating rules for chain %q: %w", chainName, err)
+	}
+
+	return nil
+}
+
+var ctStateNewExprs = []expr.Any{
+	&expr.Ct{
+		Register: 1,
+		Key:      expr.CtKeySTATE,
+	},
+	&expr.Bitwise{
+		SourceRegister: 1,
+		DestRegister:   1,
+		Len:            4,
+		Mask:           []byte{0x8, 0x0, 0x0, 0x0}, // IP_CT_NEW
+		Xor:            []byte{0x0, 0x0, 0x0, 0x0},
+	},
+	&expr.Cmp{
+		Op:       expr.CmpOpNeq,
+		Register: 1,
+		Data:     []byte{0x0, 0x0, 0x0, 0x0},
+	},
+}
+
+func newNFTAcceptRule(table *nftables.Table, chain *nftables.Chain, name string, ipv6 bool) *nftables.Rule {
+	rule := &nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: []expr.Any{
+			&expr.Meta{
+				Key:      expr.MetaKeyNFPROTO,
+				Register: 1,
+			},
+		},
+	}
+
+	proto := unix.NFPROTO_IPV4
+	if ipv6 {
+		proto = unix.NFPROTO_IPV6
+	}
+	rule.Exprs = append(rule.Exprs, &expr.Cmp{
+		Op:       expr.CmpOpEq,
+		Register: 1,
+		Data:     []byte{byte(proto)},
+	})
+
+	offset := 16
+	length := 4
+	if ipv6 {
+		offset = 24
+		length = 16
+	}
+	rule.Exprs = append(rule.Exprs, &expr.Payload{
+		OperationType:  expr.PayloadLoad,
+		DestRegister:   1,
+		SourceRegister: 0,
+		Base:           expr.PayloadBaseNetworkHeader,
+		Offset:         uint32(offset),
+		Len:            uint32(length),
+	})
+
+	setName := name + "-v4"
+	if ipv6 {
+		setName = name + "-v6"
+	}
+	rule.Exprs = append(rule.Exprs, &expr.Lookup{
+		SourceRegister: 1,
+		SetName:        setName,
+	})
+
+	rule.Exprs = append(rule.Exprs, ctStateNewExprs...)
+	rule.Exprs = append(rule.Exprs, &expr.Verdict{Kind: expr.VerdictAccept})
+
+	return rule
+}
+
+func newNFTLogDropRule(table *nftables.Table, chain *nftables.Chain, name string) *nftables.Rule {
+	return &nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: append(ctStateNewExprs,
+			&expr.Log{
+				Level: expr.LogLevelWarning,
+				Key:   1<<unix.NFTA_LOG_PREFIX | 1<<unix.NFTA_LOG_LEVEL,
+				Data:  []byte(fmt.Sprintf(logPrefix, name)),
+			},
+			&expr.Verdict{Kind: expr.VerdictDrop},
+		),
+	}
 }
 
 func newNFTEnforcer(name string, table *nftables.Table, logger *zap.Logger) *nftEnforcer {

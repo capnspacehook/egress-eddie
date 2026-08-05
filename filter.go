@@ -3,7 +3,6 @@ package egresseddie
 import (
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"code.dny.dev/ssrf"
@@ -162,12 +160,9 @@ func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLo
 		if err != nil {
 			return nil, fmt.Errorf("creating nftables connection: %w", err)
 		}
-		table, err = nft.ListTableOfFamily(config.TableName, nftables.TableFamilyINet)
+		table, err = findOrCreateTable(nft, config.TableName)
 		if err != nil {
-			if errors.Is(err, syscall.ENOENT) {
-				return nil, fmt.Errorf("specified nftables table %q does not exist", config.TableName)
-			}
-			return nil, fmt.Errorf("finding nftables inet table %q: %w", config.TableName, err)
+			return nil, err
 		}
 		if err := createPortSet(config, nft, table); err != nil {
 			return nil, err
@@ -371,45 +366,6 @@ func serve(ctx context.Context, logger *zap.Logger, srv *dns.Server) error {
 	srv.Shutdown(ctx)
 
 	return <-serveErrorC
-}
-
-func createPortSet(config *Config, nft *nftables.Conn, table *nftables.Table) error {
-	elems := make([]nftables.SetElement, 0, len(config.Filters))
-	for _, opt := range config.Filters {
-		elems = append(elems, nftables.SetElement{
-			Key: binary.BigEndian.AppendUint16(nil, opt.ListenPort),
-		})
-	}
-
-	set, err := nft.GetSetByName(table, listPortSetName)
-	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
-			set = &nftables.Set{
-				Name:     listPortSetName,
-				Table:    table,
-				Constant: true,
-				KeyType:  nftables.TypeInetService,
-			}
-			if err := nft.AddSet(set, elems); err != nil {
-				return fmt.Errorf("creating elements for listen port set %q: %w", listPortSetName, err)
-			}
-		} else {
-			return fmt.Errorf("getting listen port set %q: %w", listPortSetName, err)
-		}
-	} else {
-		// remove existing elements from set if it exists to prevent
-		// stale ports from a previous config from sticking around
-		nft.FlushSet(set)
-		if err := nft.SetAddElements(set, elems); err != nil {
-			return fmt.Errorf("creating elements for listen port set %q: %w", listPortSetName, err)
-		}
-	}
-
-	if err := nft.Flush(); err != nil {
-		return fmt.Errorf("adding elements to listen port set %q: %w", listPortSetName, err)
-	}
-
-	return nil
 }
 
 func (f *Filter) handleInvalidMsg(req *dns.Msg, err error) {
