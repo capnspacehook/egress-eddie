@@ -36,7 +36,7 @@ jobs:
           go test -tags testassert -c -race -o egress-eddie.test
           sudo ./egress-eddie.test -enable-ipv6=false -test.timeout 5m -test.v -test.shuffle on -test.run TestIntegration
 
-          go test -race -timeout 10m -v -shuffle on -rapid.checks 100_000 ./...
+          go test -tags testassert -race -timeout 10m -v -shuffle on -rapid.checks 100_000 ./...
 
       - name: Save Go cache
         if: always()
@@ -65,7 +65,7 @@ jobs:
           set +e
 
           CGO_ENABLED=0 go build -o ./egress-eddie ./cmd/egress-eddie
-          go test -tags testassert-c -o egress-eddie.test
+          go test -tags testassert -c -o egress-eddie.test
           sudo ./egress-eddie.test -binary-tests -enable-ipv6=false -test.timeout 5m -test.v -test.run TestIntegration
 
       - name: Save Go cache
