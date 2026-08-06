@@ -22,6 +22,8 @@ import (
 	egresseddie "github.com/capnspacehook/egress-eddie"
 )
 
+const defaultConfigPath = "/etc/egress-eddie.toml"
+
 //nolint:vet
 func usage() {
 	fmt.Fprint(os.Stderr, `
@@ -50,7 +52,7 @@ For more information, see https://github.com/capnspacehook/egress-eddie.
 
 func main() {
 	flag.Usage = usage
-	configPath := flag.String("c", "egress-eddie.toml", "path of the config file")
+	configPath := flag.String("c", defaultConfigPath, "path of the config file")
 	debugLogs := flag.Bool("d", false, "enable debug logging")
 	logFullDNSPackets := flag.Bool("f", false, "enable full DNS packet logging")
 	logPath := flag.String("l", "stdout", "path to log to")
