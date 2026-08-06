@@ -103,31 +103,112 @@ type logQuestion struct {
 type logAnswer struct {
 	OwnerName string `json:"owner_name"`
 	Type      string `json:"type"`
-	// Name is the target of CNAME/SRV/HTTPS/SVCB answers (MX uses it too);
-	// it is the field most answer types log their target under.
-	Name string `json:"name"`
+	// Target is where a CNAME/SRV/HTTPS/SVCB answer points; MX logs its
+	// exchange under "name" instead. See log.go's dnsRecord.
+	Target string `json:"target"`
+	Name   string `json:"name"`
 }
+
+// targetRRTypes are the answer types Egress Eddie resolves a target out of,
+// named as rrTypeToString renders them. They mirror the switch in filter.go's
+// validateAnswers. Only these types are consulted for a target: "name" is also
+// the field NS, PTR, MB and friends log their RDATA under, and a name reached
+// through one of those is not a target Egress Eddie would ever match.
+var targetRRTypes = map[string]struct{}{
+	"cname": {},
+	"srv":   {},
+	"https": {},
+	"svcb":  {},
+	"mx":    {},
+}
+
+// answerTargets returns the normalized names this response points at through
+// the target of an answer. Egress Eddie logs the answer section of every
+// response it rejects whether or not full DNS logging is on (see log.go's
+// dnsFields), so this is available for every rejected response that had
+// answers.
+func (e *logEntry) answerTargets() map[string]struct{} {
+	var targets map[string]struct{}
+	for _, a := range e.Answers {
+		if _, ok := targetRRTypes[strings.ToLower(a.Type)]; !ok {
+			continue
+		}
+		name, ok := normalizeDomain(cmp.Or(a.Target, a.Name))
+		if !ok {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[string]struct{})
+		}
+		targets[name] = struct{}{}
+	}
+
+	return targets
+}
+
+// candidateRole is how a filter saw a name it rejected. A name can be seen
+// several ways over a run of logs, so the roles of a candidate accumulate.
+type candidateRole uint8
+
+const (
+	// roleQuestion means a client asked for the name directly and was refused.
+	roleQuestion candidateRole = 1 << iota
+	// roleOwner means the name was the owner name of an answer.
+	roleOwner
+	// roleTarget means the name was, or was pointed at by, the target of an
+	// answer.
+	roleTarget
+)
 
 // candidate is a domain name that a filter would need to allow, along with why
 // we think so.
 type candidate struct {
-	name   string // normalized: lowercased, no trailing dot
-	target bool   // true => belongs in allowedTargets, false => allowedDomains
-	count  int    // number of log entries that hit this candidate (not reasons)
+	name  string        // normalized: lowercased, no trailing dot
+	roles candidateRole // every way the filter saw this name
+	count int           // number of log entries that hit this candidate (not reasons)
 	// sources counts, per client IP, how many log entries from that client hit
 	// this candidate.
 	sources map[string]int
-	// parents holds the normalized question/parent domains a target was seen
-	// under (empty for plain domain candidates).
+	// parents holds the normalized question domains the name was seen under
+	// (empty for names only ever seen in a question).
 	parents map[string]struct{}
 	sample  string // a sample raw reason, for the summary
+}
+
+// isTarget reports whether the name belongs in allowedTargets rather than
+// allowedDomains.
+//
+// A name a client asked for directly always needs an allowedDomains entry:
+// allowedTargets is only consulted for the target side of an answer, so no
+// target entry can unblock a question. That is why a question rejection wins
+// over every other role, and why a name proposed as a target moves to
+// allowedDomains as soon as a direct query for it is seen and refused.
+//
+// A name the client never asked for and only ever reached through another
+// answer's target is unblocked by an allowedTargets entry alone: Egress Eddie
+// lets an owner name inherit the match result of a target it recorded earlier
+// in the same response (see validateAnswers in filter.go), so allowing the
+// target allows the rest of the chain hanging off it. Proposing such a name as
+// an allowed domain would let a client query it directly, which the traffic
+// never showed a need for.
+//
+// Anything left is an owner name the response never pointed at -- an
+// out-of-bailiwick record a resolver has no business returning. An owner name
+// is never matched against a filter's allowed targets, so only an
+// allowedDomains entry can fix it.
+func (c *candidate) isTarget() bool {
+	if c.roles&roleQuestion != 0 {
+		return false
+	}
+
+	return c.roles&roleTarget != 0
 }
 
 // filterFindings accumulates everything learned about one filter from the logs.
 type filterFindings struct {
 	name       string
 	order      int                   // first-seen order, for stable output
-	candidates map[string]*candidate // keyed by "target\x00name" so a name can appear as both
+	candidates map[string]*candidate // keyed by normalized name
 	notes      map[string]*note      // rejections we can't turn into config, keyed by note text
 }
 
@@ -215,8 +296,10 @@ Flags:
 		return fmt.Errorf("encoding proposed config: %w", err)
 	}
 
+	emptyFilters := filtersMissingDomains(proposed)
+
 	var buf bytes.Buffer
-	writeHeader(&buf, *confPath, stats, newFilters, ambiguousFilters)
+	writeHeader(&buf, *confPath, stats, newFilters, ambiguousFilters, emptyFilters)
 	buf.WriteString(prettifyArrays(body.String(), provenance))
 
 	if *outPath == "-" {
@@ -230,8 +313,30 @@ Flags:
 		fmt.Fprintf(os.Stderr, "wrote proposed config to %s\n", *outPath)
 	}
 
-	writeSummary(os.Stderr, findings, stats)
+	writeSummary(os.Stderr, findings, stats, emptyFilters)
 	return nil
+}
+
+// filtersMissingDomains names the filters of a proposed config that Egress
+// Eddie would refuse to load because a subfilter has no allowed domains (see
+// checkConfig). The logs can leave a filter in that state honestly: a rejected
+// response proves its question was allowed by whatever config Egress Eddie was
+// running with, so a filter whose traffic only ever failed on answer names has
+// nothing to propose as a domain. Only the operator knows what the question
+// was allowed by, so this is reported rather than guessed at.
+func filtersMissingDomains(config *egresseddie.Config) []string {
+	var names []string
+	for i := range config.Filters {
+		f := &config.Filters[i]
+		for _, sf := range subFilterOpts(f) {
+			if len(sf.AllowedDomains) == 0 && !sf.AllowAllDomains {
+				names = append(names, f.Name)
+				break
+			}
+		}
+	}
+
+	return names
 }
 
 // logStats is diagnostic information about the parse, shown in the summary and
@@ -317,10 +422,35 @@ func (ff *filterFindings) ingest(e *logEntry) {
 	// If a sibling reason refused the question on a property of the message
 	// rather than on its name, proposing that name is pointless.
 	blocked := slices.ContainsFunc(reasons, blocksQuestionDomain)
+	targets := entryTargets(e, reasons)
 
 	for _, reason := range reasons {
-		ff.ingestReason(reason, qname, src, seen, blocked)
+		ff.ingestReason(reason, qname, src, seen, blocked, targets)
 	}
+}
+
+// entryTargets returns every name the entry's response pointed at through an
+// answer's target. The answer section is the accurate source, but a rejected
+// target is also named by its own reason, which covers a rejection logged
+// without answers -- an aggregated reason list is not guaranteed to come with
+// one, and the two agree whenever both are present.
+func entryTargets(e *logEntry, reasons []string) map[string]struct{} {
+	targets := e.answerTargets()
+	for _, reason := range reasons {
+		if classifyReason(reason) != reasonTarget {
+			continue
+		}
+		name, ok := normalizeDomain(firstQuoted(reason))
+		if !ok {
+			continue
+		}
+		if targets == nil {
+			targets = make(map[string]struct{})
+		}
+		targets[name] = struct{}{}
+	}
+
+	return targets
 }
 
 // questionBlockers are the parts of Egress Eddie's rejection reasons that
@@ -367,25 +497,38 @@ func blocksQuestionDomain(reason string) bool {
 // the per-entry dedup set (see ingest). blocked reports whether a sibling
 // reason on the same entry refused the question itself, in which case the
 // question's domain is dropped rather than proposed (see blocksQuestionDomain).
-func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[string]struct{}, blocked bool) {
+// targets holds the names the entry's response pointed at (see entryTargets).
+func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[string]struct{}, blocked bool, targets map[string]struct{}) {
 	quoted := firstQuoted(reason)
 
 	kind := classifyReason(reason)
 	if blocked && kind == reasonQuestionDomain {
 		// The name is real, but allowing it would not unblock anything; the
 		// blocking reason is recorded as a note in its own iteration, and that
-		// note names the domain, so nothing is hidden from the operator.
+		// note names the domain, so nothing is hidden from the operator. The
+		// role is dropped along with it, so a question that can never be
+		// unblocked doesn't pull a name out of allowedTargets either.
 		return
 	}
 
 	switch kind {
-	case reasonQuestionDomain, reasonOwnerDomain:
-		// The rejected name is the question, or an answer's owner name; either
-		// way it belongs in allowedDomains.
-		ff.addCandidate(cmp.Or(quoted, qname), false, "", reason, src, seen)
+	case reasonQuestionDomain:
+		ff.addCandidate(cmp.Or(quoted, qname), roleQuestion, "", reason, src, seen)
+	case reasonOwnerDomain:
+		// An owner name the same response reached through an earlier answer's
+		// target is a link in a chain rather than a name anyone asked for, so
+		// it is a target too; see candidate.isTarget.
+		name := cmp.Or(quoted, qname)
+		role := roleOwner
+		if normalized, ok := normalizeDomain(name); ok {
+			if _, isTarget := targets[normalized]; isTarget {
+				role |= roleTarget
+			}
+		}
+		ff.addCandidate(name, role, qname, reason, src, seen)
 	case reasonTarget:
 		// The question domain is the parent the target was resolved under.
-		ff.addCandidate(quoted, true, qname, reason, src, seen)
+		ff.addCandidate(quoted, roleTarget, qname, reason, src, seen)
 	default:
 		// Not fixable by allowing a domain name (IP/CIDR denial, unsupported
 		// query type, malformed name, oversized message, etc.). Record it so
@@ -398,10 +541,14 @@ func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[strin
 	}
 }
 
-// addCandidate records a domain/target candidate. parent, if non-empty, is the
-// question domain a target was seen under. src is the client IP (may be ""),
-// and seen dedupes within a single log entry.
-func (ff *filterFindings) addCandidate(rawName string, target bool, parent, reason, src string, seen map[string]struct{}) {
+// addCandidate records a candidate name and the role the filter saw it in.
+// parent, if non-empty, is the question domain the name was seen under. src is
+// the client IP (may be ""), and seen dedupes within a single log entry.
+//
+// Candidates are keyed by name alone: whether a name belongs in allowedDomains
+// or allowedTargets is decided from every role it was ever seen in, not from
+// the first one, so the two must not become separate candidates.
+func (ff *filterFindings) addCandidate(rawName string, role candidateRole, parent, reason, src string, seen map[string]struct{}) {
 	name, ok := normalizeDomain(rawName)
 	if !ok {
 		// A name we can't turn into a valid config entry; surface it as a note
@@ -410,30 +557,27 @@ func (ff *filterFindings) addCandidate(rawName string, target bool, parent, reas
 		return
 	}
 
-	key := fmt.Sprintf("%t\x00%s", target, name)
-	c := ff.candidates[key]
+	c := ff.candidates[name]
 	if c == nil {
 		c = &candidate{
 			name:    name,
-			target:  target,
 			sources: make(map[string]int),
 			parents: make(map[string]struct{}),
 			sample:  reason,
 		}
-		ff.candidates[key] = c
+		ff.candidates[name] = c
 	}
-	// Record target provenance regardless of dedup; it's a set, so repeats are
-	// harmless and we want every parent a target appeared under.
-	if target {
-		if p, ok := normalizeDomain(parent); ok {
-			c.parents[p] = struct{}{}
-		}
+	c.roles |= role
+	// Record provenance regardless of dedup; it's a set, so repeats are
+	// harmless and we want every parent the name appeared under.
+	if p, ok := normalizeDomain(parent); ok {
+		c.parents[p] = struct{}{}
 	}
 
-	if _, dup := seen[key]; dup {
+	if _, dup := seen[name]; dup {
 		return
 	}
-	seen[key] = struct{}{}
+	seen[name] = struct{}{}
 	c.count++
 	if src != "" {
 		c.sources[src]++
@@ -633,7 +777,7 @@ func proposalSubFilter(f *egresseddie.FilterOptions) *egresseddie.SubFilterOptio
 // parent domain(s) it was resolved under, into prov[filter][target].
 func (ff *filterFindings) recordProvenance(prov map[string]map[string][]string, targets []string) {
 	for _, t := range targets {
-		c := ff.candidates[fmt.Sprintf("%t\x00%s", true, t)]
+		c := ff.candidates[t]
 		if c == nil {
 			continue
 		}
@@ -682,7 +826,7 @@ func (ff *filterFindings) resolve(f *egresseddie.FilterOptions) (domains, target
 	domainSet := make(map[string]struct{})
 	var targetCandidates []*candidate
 	for _, c := range ff.candidates {
-		if c.target {
+		if c.isTarget() {
 			targetCandidates = append(targetCandidates, c)
 			continue
 		}
@@ -797,7 +941,7 @@ func removeNames(names, remove []string) []string {
 
 // --- output ------------------------------------------------------------------
 
-func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambiguousFilters []string) {
+func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambiguousFilters, emptyFilters []string) {
 	fmt.Fprintln(w, "# Proposed Egress Eddie config generated by ee-configgen.")
 	fmt.Fprintf(w, "# Derived from %d rejected log entries across %d filter(s).\n", stats.rejected, stats.filtersSeen)
 	if confPath != "" {
@@ -822,6 +966,16 @@ func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambig
 		fmt.Fprintln(w, "# the filter that rejected traffic, so nothing was proposed for them. See")
 		fmt.Fprintln(w, "# the summary and add the names to the subfilter that should allow them:")
 		for _, name := range ambiguousFilters {
+			fmt.Fprintf(w, "#   - %q\n", name)
+		}
+	}
+	if len(emptyFilters) > 0 {
+		fmt.Fprintln(w, "#")
+		fmt.Fprintln(w, "# The following filters have no allowed domains, which Egress Eddie")
+		fmt.Fprintln(w, "# REFUSES TO LOAD. Their traffic was only ever rejected on names from")
+		fmt.Fprintln(w, "# answers, so the logs never showed what their questions were allowed")
+		fmt.Fprintln(w, "# by; add that to each filter's allowedDomains before use:")
+		for _, name := range emptyFilters {
 			fmt.Fprintf(w, "#   - %q\n", name)
 		}
 	}
@@ -935,7 +1089,7 @@ func renderArray(indent, key string, elements []string, comments map[string][]st
 	return lines
 }
 
-func writeSummary(w io.Writer, findings map[string]*filterFindings, stats logStats) {
+func writeSummary(w io.Writer, findings map[string]*filterFindings, stats logStats, emptyFilters []string) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "=== ee-configgen summary ===")
 	fmt.Fprintf(w, "log lines read:        %d\n", stats.lines)
@@ -943,11 +1097,17 @@ func writeSummary(w io.Writer, findings map[string]*filterFindings, stats logSta
 	fmt.Fprintf(w, "unparseable lines:     %d\n", stats.skippedLines)
 	fmt.Fprintf(w, "rejected entries:      %d\n", stats.rejected)
 	fmt.Fprintf(w, "filters with activity: %d\n", stats.filtersSeen)
+	if len(emptyFilters) > 0 {
+		fmt.Fprintf(w, "\nfilters left with no allowed domains, which Egress Eddie will not load:\n")
+		for _, name := range emptyFilters {
+			fmt.Fprintf(w, "    %s\n", name)
+		}
+	}
 
 	for _, ff := range sortedFindings(findings) {
 		var domains, targets []*candidate
 		for _, c := range ff.candidates {
-			if c.target {
+			if c.isTarget() {
 				targets = append(targets, c)
 			} else {
 				domains = append(domains, c)

@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
@@ -16,6 +17,7 @@ import (
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/rdata"
 	"github.com/BurntSushi/toml"
+	"github.com/matryer/is"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"pgregory.net/rapid"
@@ -125,6 +127,7 @@ func testProposedConfig(t *rapid.T) {
 	proposed, newFilters, _, provenance := buildConfig(existing, findings)
 	s.assertCanary(t, proposed)
 	s.assertAllowAllUntouched(t, proposed)
+	s.assertChainedOwnersAreTargets(t, proposed)
 
 	confBytes := s.encode(t, proposed, newFilters, provenance)
 
@@ -729,7 +732,7 @@ func (s *scenario) assertFindings(t *rapid.T, findings map[string]*filterFinding
 				}
 			}
 			// Every target was resolved under some question.
-			if c.target && len(c.parents) == 0 {
+			if c.isTarget() && len(c.parents) == 0 {
 				t.Fatalf("filter %q: target %q has no parent domain", name, c.name)
 			}
 		}
@@ -771,6 +774,38 @@ func (s *scenario) assertAllowAllUntouched(t *rapid.T, proposed *egresseddie.Con
 		if len(pf.AllowedDomains) != 0 || len(pf.AllowedTargets) != 0 {
 			t.Fatalf("proposed config added entries to allow-all filter %q: domains %v, targets %v",
 				f.Name, pf.AllowedDomains, pf.AllowedTargets)
+		}
+	}
+}
+
+// assertChainedOwnersAreTargets checks that a name no client ever asked for,
+// which a response only reached by following an earlier answer's target, is
+// proposed as an allowed target rather than an allowed domain. Egress Eddie
+// lets such an owner name inherit the match result of the target it saw first,
+// so the target entry alone unblocks the chain; proposing the name as an
+// allowed domain would additionally let a client query it directly, which none
+// of the traffic needed.
+//
+// The names a scenario chains to are drawn from trafficTargets, which shares no
+// name with the trafficDomains it questions, so a chained owner is never also a
+// question and can never legitimately need an allowedDomains entry.
+func (s *scenario) assertChainedOwnersAreTargets(t *rapid.T, proposed *egresseddie.Config) {
+	t.Helper()
+
+	for _, e := range s.exchanges {
+		for i := 1; i < len(e.answers); i++ {
+			if e.answers[i].owner != e.answers[i-1].target {
+				continue
+			}
+			f := filterByName(proposed, e.filter)
+			if f == nil {
+				t.Fatalf("proposed config has no filter %q", e.filter)
+			}
+			name := egresseddie.PrepareDomainName(e.answers[i].owner)
+			if slices.Contains(f.AllowedDomains, name) {
+				t.Fatalf("filter %q: %q was only ever reached as an answer target, but was proposed as an allowed domain: %v",
+					e.filter, name, f.AllowedDomains)
+			}
 		}
 	}
 }
@@ -849,12 +884,168 @@ func TestPrefixLabelsNotStripped(t *testing.T) {
 // with the given normalized name.
 func hasDomainCandidate(ff *filterFindings, name string) bool {
 	for _, c := range ff.candidates {
-		if !c.target && c.name == name {
+		if !c.isTarget() && c.name == name {
 			return true
 		}
 	}
 
 	return false
+}
+
+// --- answer-only names -------------------------------------------------------
+
+// reportedResponseRejected is a "response rejected" line Egress Eddie really
+// wrote, kept verbatim so the field names ee-configgen reads are pinned to the
+// ones log.go emits. A question the filter allowed was answered with a CNAME to
+// a name it did not, and the AAAA that hangs off that CNAME carries the same
+// name as its owner, so the entry rejects it twice: once as a target, once as
+// an owner name.
+const reportedResponseRejected = `{"level":"info","time":"2026-08-02T12:02:38.642534622-04:00","msg":"response rejected","filter.name":"filter","id":"236","conn.src":"1.1.1.1:34967","reasons":["owner domain name \"target.domain.net.\" in answer of RR type aaaa is not allowed","target domain name \"target.domain.net.\" in answer is not allowed"],"id":60770,"opcode":0,"flags":["qr","rd","ra"],"resp-code":"noerror","questions":[{"name":"example.com.","class":"in","type":"aaaa"}],"answers":[{"owner_name":"example.com.","target":"target.domain.net.","type":"cname","ttl":2210},{"owner_name":"target.domain.net.","ip":"2a04:4e42:77::644","type":"aaaa","ttl":597}]}`
+
+// TestAnswerOnlyNamesAreTargets checks where a rejected name is proposed based
+// on how the filter saw it. A name a response only reached through an answer's
+// target belongs in allowedTargets, which is enough to unblock the whole chain;
+// it moves to allowedDomains only once a client is seen querying it directly
+// and being refused, because no target entry can unblock a question. An owner
+// name nothing pointed at stays in allowedDomains, which is the only thing that
+// can fix it.
+func TestAnswerOnlyNamesAreTargets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		question  = "example.com."
+		chained   = "target.domain.net."
+		unrelated = "tracker.example.test."
+	)
+
+	directlyQueried := rejectionLog(t, msgRequestRejected, question, nil,
+		[]string{fmt.Sprintf("domain name %q in question is not allowed", chained)})
+
+	tests := []struct {
+		name        string
+		existing    []egresseddie.FilterOptions
+		logs        []string
+		wantDomains []string
+		wantTargets []string
+	}{
+		{
+			name:        "chained owner name is a target",
+			logs:        []string{reportedResponseRejected},
+			wantTargets: []string{"target.domain.net"},
+		},
+		{
+			name: "a direct query moves it to allowed domains",
+			existing: []egresseddie.FilterOptions{{
+				Name:       "filter",
+				ListenPort: 5301,
+				SubFilterOptions: egresseddie.SubFilterOptions{
+					AllowedDomains: []string{"example.com"},
+					AllowedTargets: []string{"target.domain.net"},
+				},
+			}},
+			logs:        []string{reportedResponseRejected, directlyQueried},
+			wantDomains: []string{"example.com", "target.domain.net"},
+		},
+		{
+			name: "an owner name nothing points at is a domain",
+			logs: []string{rejectionLog(t, msgResponseRejected, question,
+				[]map[string]any{
+					{"owner_name": question, "ip": "93.184.216.34", "type": "aaaa"},
+					{"owner_name": unrelated, "ip": "93.184.216.34", "type": "a"},
+				},
+				[]string{fmt.Sprintf("owner domain name %q in answer of RR type a is not allowed", unrelated)})},
+			wantDomains: []string{"tracker.example.test"},
+		},
+		{
+			name: "an MX exchange is a target",
+			logs: []string{rejectionLog(t, msgResponseRejected, question,
+				[]map[string]any{
+					{"owner_name": question, "pref": 10, "name": chained, "type": "mx"},
+					{"owner_name": chained, "ip": "93.184.216.34", "type": "a"},
+				},
+				[]string{fmt.Sprintf("owner domain name %q in answer of RR type a is not allowed", chained)})},
+			wantTargets: []string{"target.domain.net"},
+		},
+		{
+			name: "an NS name is not a target",
+			// NS logs its RDATA under "name" the way MX does, but Egress Eddie
+			// never matches it as a target, so a name reached that way can only
+			// be allowed as a domain.
+			logs: []string{rejectionLog(t, msgResponseRejected, question,
+				[]map[string]any{
+					{"owner_name": question, "name": unrelated, "type": "ns"},
+					{"owner_name": unrelated, "ip": "93.184.216.34", "type": "a"},
+				},
+				[]string{fmt.Sprintf("owner domain name %q in answer of RR type a is not allowed", unrelated)})},
+			wantDomains: []string{"tracker.example.test"},
+		},
+		{
+			name: "the target reason alone is enough without answers",
+			// An entry logged without an answer section still names the target
+			// in a reason of its own, which is the same conclusion.
+			logs: []string{rejectionLog(t, msgResponseRejected, question, nil, []string{
+				fmt.Sprintf("owner domain name %q in answer of RR type aaaa is not allowed", chained),
+				fmt.Sprintf("target domain name %q in answer is not allowed", chained),
+			})},
+			wantTargets: []string{"target.domain.net"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			findings, stats, err := parseLogs(strings.NewReader(strings.Join(tt.logs, "\n")))
+			is.NoErr(err)
+			is.Equal(len(tt.logs), stats.rejected) // every line is a rejection ee-configgen understands
+
+			proposed, _, _, _ := buildConfig(&egresseddie.Config{Filters: tt.existing}, findings)
+			f := filterByName(proposed, "filter")
+			is.True(f != nil) // the filter the rejections were logged against is proposed
+
+			is.Equal(tt.wantDomains, nilIfEmpty(f.AllowedDomains))
+			is.Equal(tt.wantTargets, nilIfEmpty(f.AllowedTargets))
+		})
+	}
+}
+
+// nilIfEmpty normalizes an empty allowlist to nil so a table can spell "no
+// entries" one way. Dropping the last name from a list leaves an allocated
+// empty slice behind, which the TOML encoder omits just as it does a nil one.
+func nilIfEmpty(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+
+	return names
+}
+
+// rejectionLog renders one of the rejection log lines Egress Eddie writes, in
+// the shape log.go's dnsFields produces. The answer objects are spelled out by
+// the caller so a field ee-configgen reads under the wrong name is caught here
+// rather than only by the end-to-end test.
+func rejectionLog(t *testing.T, msg, question string, answers []map[string]any, reasons []string) string {
+	t.Helper()
+
+	entry := map[string]any{
+		"level":       "info",
+		"msg":         msg,
+		"filter.name": "filter",
+		"conn.src":    "192.168.1.10:34967",
+		"reasons":     reasons,
+		"questions":   []map[string]any{{"name": question, "class": "in", "type": "aaaa"}},
+	}
+	if len(answers) > 0 {
+		entry["answers"] = answers
+	}
+
+	line, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatalf("marshaling log entry: %v", err)
+	}
+
+	return string(line)
 }
 
 // --- allow-all domains -------------------------------------------------------
@@ -997,9 +1188,13 @@ func TestSubFilters(t *testing.T) {
 // addTestCandidate adds a synthetic candidate to ff the way ingest would, for
 // tests that drive resolve/buildConfig without going through the logs.
 func addTestCandidate(ff *filterFindings, name string, target bool, parents []string) {
+	role := roleQuestion
+	if target {
+		role = roleTarget
+	}
 	c := &candidate{
 		name:    name,
-		target:  target,
+		roles:   role,
 		count:   1,
 		sources: map[string]int{"192.168.1.10": 1},
 		parents: make(map[string]struct{}),
@@ -1007,5 +1202,5 @@ func addTestCandidate(ff *filterFindings, name string, target bool, parents []st
 	for _, p := range parents {
 		c.parents[p] = struct{}{}
 	}
-	ff.candidates[fmt.Sprintf("%t\x00%s", target, name)] = c
+	ff.candidates[name] = c
 }
