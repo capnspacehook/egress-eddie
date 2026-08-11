@@ -282,11 +282,12 @@ Flags:
 		}
 	}
 
-	proposed, newFilters, ambiguousFilters, provenance := buildConfig(existing, findings)
+	proposed, newFilters, ambiguousFilters, proposals := buildConfig(existing, findings)
 
-	// Encode the config body, then annotate each allowedTargets element with the
-	// parent domain(s) it came from; the TOML encoder emits arrays inline and
-	// can't attach per-element comments, so we expand them afterwards.
+	// Encode the config body, then split out the names we added and annotate
+	// each allowedTargets element with the parent domain(s) it came from; the
+	// TOML encoder emits arrays inline and can't attach per-element comments, so
+	// we expand them afterwards.
 	var body bytes.Buffer
 	enc := toml.NewEncoder(&body)
 	// Keep keys under [[filters]] flush-left instead of indented; array
@@ -300,7 +301,7 @@ Flags:
 
 	var buf bytes.Buffer
 	writeHeader(&buf, *confPath, stats, newFilters, ambiguousFilters, emptyFilters)
-	buf.WriteString(prettifyArrays(body.String(), provenance))
+	buf.WriteString(prettifyArrays(body.String(), proposals))
 
 	if *outPath == "-" {
 		if _, err := os.Stdout.Write(buf.Bytes()); err != nil {
@@ -683,14 +684,22 @@ func prepareName(name, def string) string {
 	return def
 }
 
+// proposal is what ee-configgen added to one filter, used to render the added
+// names in their own commented block.
+type proposal struct {
+	domains map[string]struct{}
+	targets map[string]struct{}
+	// parents holds the sorted parent domain(s) each target was resolved
+	// under, for the comment its element gets.
+	parents map[string][]string
+}
+
 // buildConfig merges log findings into the existing config, returning the
 // proposed config, the names of filters that were newly created (which need a
 // listenPort filled in), the names of filters whose findings couldn't be
-// attributed to one of their subfilters (see proposalSubFilter), and the
-// provenance of every allowed target that was added (filter name -> target name
-// -> sorted parent domains). The provenance is used to annotate each
-// allowedTargets element with a comment.
-func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindings) (*egresseddie.Config, []string, []string, map[string]map[string][]string) {
+// attributed to one of their subfilters (see proposalSubFilter), and what was
+// added to each filter, keyed by filter name.
+func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindings) (*egresseddie.Config, []string, []string, map[string]*proposal) {
 	out := *existing // copy globals
 	out.Filters = slices.Clone(existing.Filters)
 
@@ -703,7 +712,7 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 	}
 
 	var newFilters, ambiguousFilters []string
-	provenance := make(map[string]map[string][]string)
+	proposals := make(map[string]*proposal)
 
 	// Process filters in a stable order: existing first (config order), then
 	// log-only filters by first-seen order.
@@ -720,7 +729,7 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 			out.Filters = append(out.Filters, nf)
 			byName[ff.name] = len(out.Filters) - 1
 			newFilters = append(newFilters, ff.name)
-			ff.recordProvenance(provenance, targets)
+			ff.recordProposal(proposals, domains, targets)
 			continue
 		}
 
@@ -737,10 +746,10 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 		// an allowed domain subsumes a target entry of the same name, and
 		// checkConfig rejects a subfilter that specifies both
 		sf.AllowedTargets = removeNames(mergeSorted(sf.AllowedTargets, targets), domains)
-		ff.recordProvenance(provenance, targets)
+		ff.recordProposal(proposals, domains, targets)
 	}
 
-	return &out, newFilters, ambiguousFilters, provenance
+	return &out, newFilters, ambiguousFilters, proposals
 }
 
 // subFilterOpts returns every subfilter a filter's allowed names live in. A
@@ -773,22 +782,35 @@ func proposalSubFilter(f *egresseddie.FilterOptions) *egresseddie.SubFilterOptio
 	}
 }
 
-// recordProvenance records, for each newly added target of this filter, the
-// parent domain(s) it was resolved under, into prov[filter][target].
-func (ff *filterFindings) recordProvenance(prov map[string]map[string][]string, targets []string) {
+// recordProposal records the names added to this filter, and the parent
+// domain(s) each added target was resolved under, into props[filter].
+func (ff *filterFindings) recordProposal(props map[string]*proposal, domains, targets []string) {
+	if len(domains) == 0 && len(targets) == 0 {
+		return
+	}
+
+	p := props[ff.name]
+	if p == nil {
+		p = &proposal{
+			domains: make(map[string]struct{}),
+			targets: make(map[string]struct{}),
+			parents: make(map[string][]string),
+		}
+		props[ff.name] = p
+	}
+
+	for _, d := range domains {
+		p.domains[d] = struct{}{}
+	}
 	for _, t := range targets {
+		p.targets[t] = struct{}{}
 		c := ff.candidates[t]
 		if c == nil {
 			continue
 		}
-		parents := sortedKeys(c.parents)
-		if len(parents) == 0 {
-			continue
+		if parents := sortedKeys(c.parents); len(parents) > 0 {
+			p.parents[t] = parents
 		}
-		if prov[ff.name] == nil {
-			prov[ff.name] = make(map[string][]string)
-		}
-		prov[ff.name][t] = parents
 	}
 }
 
@@ -990,12 +1012,14 @@ var arrayKeyRE = regexp.MustCompile(`^(\s*)([A-Za-z0-9_]+) = \[(.*)\]\s*$`)
 // prettifyArrays rewrites every inline, non-empty array assignment in the
 // encoded TOML into a multi-line array with one element per line. BurntSushi
 // emits arrays inline on a single line and offers no option to wrap them, so we
-// expand them here for readability. allowedTargets elements additionally get a
-// trailing "# from <parents>" comment naming the parent domain(s) each target
-// was resolved under (targets already present in the input config, which have
-// no recorded provenance, are left un-commented). Trailing commas and element
-// comments are both valid TOML, so the result still parses.
-func prettifyArrays(tomlText string, provenance map[string]map[string][]string) string {
+// expand them here for readability. The names ee-configgen added are moved into
+// their own block at the end of the array (see renderArray), and allowedTargets
+// elements additionally get a trailing "# from <parents>" comment naming the
+// parent domain(s) each target was resolved under (targets already present in
+// the input config have no recorded parents and are left un-commented).
+// Trailing commas and element comments are both valid TOML, so the result still
+// parses.
+func prettifyArrays(tomlText string, proposals map[string]*proposal) string {
 	lines := strings.Split(tomlText, "\n")
 	out := make([]string, 0, len(lines))
 	curFilter := ""
@@ -1029,11 +1053,17 @@ func prettifyArrays(tomlText string, provenance map[string]map[string][]string) 
 			continue
 		}
 
+		var added map[string]struct{}
 		var comments map[string][]string
-		if key == "allowedTargets" {
-			comments = provenance[curFilter]
+		if p := proposals[curFilter]; p != nil {
+			switch key {
+			case "allowedDomains":
+				added = p.domains
+			case "allowedTargets":
+				added, comments = p.targets, p.parents
+			}
 		}
-		out = append(out, renderArray(indent, key, elements, comments)...)
+		out = append(out, renderArray(indent, key, elements, added, comments)...)
 	}
 
 	return strings.Join(out, "\n")
@@ -1068,23 +1098,39 @@ func arrayElements(inner string) []string {
 	return items
 }
 
-// renderArray formats a multi-line array for key. If comments is non-nil, each
-// element whose unquoted value has an entry gets a trailing "# from <parents>"
-// comment.
-func renderArray(indent, key string, elements []string, comments map[string][]string) []string {
-	lines := make([]string, 0, len(elements)+2)
+// renderArray formats a multi-line array for key. Elements in added are moved
+// below the ones that were already there, under a comment marking them as
+// ee-configgen's, so an operator can see at a glance what the tool proposed.
+// Each element whose unquoted value has an entry in comments gets a trailing
+// "# from <parents>" comment.
+func renderArray(indent, key string, elements []string, added map[string]struct{}, comments map[string][]string) []string {
+	lines := make([]string, 0, len(elements)+4)
 	lines = append(lines, indent+key+" = [")
+
+	var addedLines []string
 	for _, e := range elements {
+		// an element that isn't a quoted string can't be one of ours; the
+		// empty value an unquoting failure yields is in neither map
+		v, _ := strconv.Unquote(e)
 		elem := indent + "  " + e + ","
-		if comments != nil {
-			if v, err := strconv.Unquote(e); err == nil {
-				if parents := comments[v]; len(parents) > 0 {
-					elem += " # from " + strings.Join(parents, ", ")
-				}
-			}
+		if parents := comments[v]; len(parents) > 0 {
+			elem += " # from " + strings.Join(parents, ", ")
+		}
+		if _, ok := added[v]; ok {
+			addedLines = append(addedLines, elem)
+			continue
 		}
 		lines = append(lines, elem)
 	}
+
+	if len(addedLines) > 0 {
+		if len(lines) > 1 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, indent+"  # added by ee-configgen")
+		lines = append(lines, addedLines...)
+	}
+
 	lines = append(lines, indent+"]")
 	return lines
 }

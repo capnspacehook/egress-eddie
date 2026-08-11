@@ -585,7 +585,7 @@ func (s *scenario) toolConfig(t *rapid.T) *egresseddie.Config {
 // things the tool leaves for the operator: the placeholder listenPort of every
 // filter it created, and the global settings it has no way to know when it
 // isn't given a config to build on.
-func (s *scenario) encode(t *rapid.T, proposed *egresseddie.Config, newFilters []string, provenance map[string]map[string][]string) []byte {
+func (s *scenario) encode(t *rapid.T, proposed *egresseddie.Config, newFilters []string, proposals map[string]*proposal) []byte {
 	t.Helper()
 
 	var body bytes.Buffer
@@ -594,12 +594,12 @@ func (s *scenario) encode(t *rapid.T, proposed *egresseddie.Config, newFilters [
 	if err := enc.Encode(proposed); err != nil {
 		t.Fatalf("encoding proposed config: %v", err)
 	}
-	text := prettifyArrays(body.String(), provenance)
+	text := prettifyArrays(body.String(), proposals)
 
 	// Every target the tool added must say which question it was resolved
-	// under; an empty provenance means it lost track of the questions.
-	for _, targets := range provenance {
-		for target, parents := range targets {
+	// under; no recorded parents means it lost track of the questions.
+	for _, p := range proposals {
+		for target, parents := range p.parents {
 			comment := fmt.Sprintf("%q, # from %s", target, strings.Join(parents, ", "))
 			if !strings.Contains(text, comment) {
 				t.Fatalf("proposed config is missing %q:\n%s", comment, text)
