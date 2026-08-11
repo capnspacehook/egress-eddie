@@ -532,15 +532,14 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		udpUpstream = sender.TransportType() == "udp"
 	}
 
-	if udpUpstream {
-		// randomize the ID and question name, this will help detect
-		// blind spoofing attempts if we're forwarding over UDP
-		randomizeRequest(&ri, req)
-	}
+	// randomize the ID and question name, this will help detect
+	// blind spoofing attempts if we're forwarding over UDP
+	randomizeRequest(&ri, req, udpUpstream)
+
 	var reqRespReset bool
 	defer func() {
-		if udpUpstream && !reqRespReset {
-			restoreRequestResponse(ri, req, resp)
+		if !reqRespReset {
+			restoreRequestResponse(ri, req, resp, udpUpstream)
 		}
 	}()
 
@@ -560,12 +559,10 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 		return resp, errGate.disallowedError()
 	}
 
-	if udpUpstream {
-		// restore the request and response IDs and names so logs will be
-		// accurate and callers can match the request to the response
-		restoreRequestResponse(ri, req, resp)
-		reqRespReset = true
-	}
+	// restore the request and response IDs and names so logs will be
+	// accurate and callers can match the request to the response
+	restoreRequestResponse(ri, req, resp, udpUpstream)
+	reqRespReset = true
 
 	if err := f.prepareResponse(ri, req, resp, isUDP); err != nil {
 		return resp, errGate.serveFailError(err)
@@ -640,6 +637,16 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 
+	if dnsMsg.Authoritative || dnsMsg.Truncated || dnsMsg.RecursionAvailable || dnsMsg.Zero {
+		if errGate.stop(errors.New("request contains flags only valid in a response")) {
+			return ri, 0, errGate
+		}
+	}
+	if dnsMsg.Rcode != 0 {
+		if errGate.stop(fmt.Errorf("request contains rcode %s", rcodeToString(dnsMsg.Rcode))) {
+			return ri, 0, errGate
+		}
+	}
 	if ri.Opcode != dns.OpcodeQuery {
 		if errGate.stop(fmt.Errorf("question opcode %s is not QUERY", opcodeToString(ri.Opcode))) {
 			return ri, 0, errGate
@@ -671,30 +678,42 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 	return ri, res, errGate.result()
 }
 
-func randomizeRequest(ri *types.RequestInfo, req *dns.Msg) {
+func randomizeRequest(ri *types.RequestInfo, req *dns.Msg, randomizeQCase bool) {
 	ri.OriginalID = req.ID
-	ri.OriginalName = req.Question[0].Header().Name
 	ri.ID = dns.ID()
-	ri.Name = dnsutil.Randomize(ri.Name)
-
 	req.ID = ri.ID
+
+	if !randomizeQCase {
+		return
+	}
+
+	ri.OriginalName = req.Question[0].Header().Name
+	ri.Name = dnsutil.Randomize(ri.Name)
 	req.Question[0].Header().Name = ri.Name
 }
 
-func restoreRequestResponse(ri types.RequestInfo, req, resp *dns.Msg) {
+func restoreRequestResponse(ri types.RequestInfo, req, resp *dns.Msg, randomizeQCase bool) {
 	// restore the original ID and name so details in the logs are
 	// accurate to the original request
 	req.ID = ri.OriginalID
-	// the request should be validated already so this is safe
-	req.Question[0].Header().Name = ri.OriginalName
+	req.RecursionDesired = ri.RecursionDesired
+	if randomizeQCase {
+		// the request should be validated already so this is safe
+		req.Question[0].Header().Name = ri.OriginalName
+	}
 
 	if resp != nil {
 		resp.Data = resp.Data[:0]
 		// restore the ID and name originally in the request so clients
 		// can match the request to the response correctly
 		resp.ID = ri.OriginalID
+
+		// we force this flag to be set on requests but set it to what the
+		// client originally set on the response so it's what they expect
+		resp.RecursionDesired = ri.RecursionDesired
+
 		// the response may not be validated so check just in case
-		if len(resp.Question) == 0 || resp.Question[0].Header() == nil {
+		if !randomizeQCase || len(resp.Question) == 0 || resp.Question[0].Header() == nil {
 			return
 		}
 		resp.Question[0].Header().Name = ri.OriginalName
@@ -705,10 +724,19 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	// set the DNSSEC flag to false so DNSSEC records won't be sent in
 	// a response which we will reject
 	req.Security = false
+	req.AuthenticatedData = false
+	req.CheckingDisabled = false
+
+	// always set recursion desired; the upstream should be a recursive
+	// resolver and it's one less bit for information to leak through
+	req.RecursionDesired = true
+
 	// EDNS is hop-by-hop, we don't want client's EDNS options passing
 	// through to the server as they could be used to leak information
 	// and they don't need to be passed through
 	req.Pseudo = req.Pseudo[:0]
+	req.CompactAnswers = false
+	req.Delegation = false
 	if udp {
 		// Clamp the message size to a reasonable value
 		req.UDPSize = min(max(req.UDPSize, dns.MinMsgSize), dns.DefaultMsgSize)
@@ -1087,11 +1115,25 @@ func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, 
 	return nil
 }
 
-func (f *Filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
+func (f *Filter) stripResponse(ri types.RequestInfo, resp *dns.Msg) {
 	// strip additional records, they aren't required and could be used
 	// as a covert channel
 	resp.Extra = resp.Extra[:0]
 	resp.Pseudo = resp.Pseudo[:0]
+	resp.Security = false
+	resp.CompactAnswers = false
+	resp.Delegation = false
+
+	// always set recursion available; the upstream should be a
+	// recursive resolver
+	resp.RecursionAvailable = true
+
+	// we are a forwarding resolver so this should never be set
+	resp.Authoritative = false
+	// clear these flags we clear on requests as well to match
+	resp.Zero = false
+	resp.AuthenticatedData = false
+	resp.CheckingDisabled = false
 
 	if resp.Rcode == dns.RcodeSuccess {
 		// if the response is successful no authority records are
@@ -1116,7 +1158,7 @@ func (f *Filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 		// class than the request, and SOA records that aren't an
 		// ancestor of the request's question name
 		soa, ok := rr.(*dns.SOA)
-		if !ok || soa.Hdr.Class != reqInfo.Class || !dnsutil.IsBelow(soa.Hdr.Name, qname) {
+		if !ok || soa.Hdr.Class != ri.Class || !dnsutil.IsBelow(soa.Hdr.Name, qname) {
 			continue
 		}
 
@@ -1124,7 +1166,7 @@ func (f *Filter) stripResponse(reqInfo types.RequestInfo, resp *dns.Msg) {
 		soa.Minttl = f.clampTTL(soa.Minttl)
 
 		// zero out the SOA fields that should not be required for
-		// normal usage; they can be used as a covert channel as well=
+		// normal usage; they can be used as a covert channel as well
 		soa.Ns = "."
 		soa.Mbox = "."
 		soa.Serial = 0

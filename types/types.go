@@ -16,10 +16,11 @@ type RequestInfo struct {
 
 	ID uint16
 	// Name is the raw question name from the request, fully qualified.
-	Name   string
-	Type   uint16
-	Opcode uint8
-	Class  uint16
+	Name             string
+	Type             uint16
+	Opcode           uint8
+	Class            uint16
+	RecursionDesired bool
 }
 
 func NewRequestInfo(req *dns.Msg) (RequestInfo, error) {
@@ -30,10 +31,11 @@ func NewRequestInfo(req *dns.Msg) (RequestInfo, error) {
 	}
 
 	return RequestInfo{
-		ID:     req.ID,
-		Name:   h.Name,
-		Type:   dns.RRToType(q),
-		Opcode: req.Opcode,
-		Class:  h.Class,
+		ID:               req.ID,
+		Name:             h.Name,
+		Type:             dns.RRToType(q),
+		Opcode:           req.Opcode,
+		Class:            h.Class,
+		RecursionDesired: req.RecursionDesired,
 	}, nil
 }
