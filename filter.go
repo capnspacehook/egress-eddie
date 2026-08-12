@@ -923,12 +923,15 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			// allowed RR type that we don't check
 			emptyTarget = true
 		}
+
+		// clamp the TTL first so all answers have a TTL in the
+		// configured range
+		ttl := f.clampTTL(h.TTL)
+		h.TTL = ttl
+
 		if emptyTarget || target == "." {
 			continue
 		}
-
-		ttl := f.clampTTL(h.TTL)
-		h.TTL = ttl
 
 		// restrict the subfilters that can match the target to what
 		// matched the owner name
