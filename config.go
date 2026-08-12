@@ -173,7 +173,7 @@ func (c *Config) SetEnforcer(createEnforcer EnforcerCreator) {
 func (c *Config) String() string {
 	cb, err := toml.Marshal(c)
 	if err != nil {
-		return "<error marshalling config: " + err.Error() + ">"
+		return "<error marshaling config: " + err.Error() + ">"
 	}
 	return string(cb)
 }

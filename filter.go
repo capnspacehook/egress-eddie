@@ -279,15 +279,8 @@ func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer Enforce
 		f.subFilters[i] = sf
 	}
 
-	var err error
-	f.udpSrv, err = f.newServer(opts.ListenPort, "udp", 0)
-	if err != nil {
-		return nil, err
-	}
-	f.tcpSrv, err = f.newServer(opts.ListenPort, "tcp", *opts.MaxTCPConnections)
-	if err != nil {
-		return nil, err
-	}
+	f.udpSrv = f.newServer(opts.ListenPort, "udp", 0)
+	f.tcpSrv = f.newServer(opts.ListenPort, "tcp", *opts.MaxTCPConnections)
 
 	return &f, nil
 }
@@ -312,7 +305,7 @@ func (sf *subFilter) close() {
 	sf.allowedTargets.Stop()
 }
 
-func (f *Filter) newServer(listenPort uint16, network string, maxTCPConns uint) (*dns.Server, error) {
+func (f *Filter) newServer(listenPort uint16, network string, maxTCPConns uint) *dns.Server {
 	srv := dns.NewServer()
 	srv.Addr = ":" + strconv.FormatUint(uint64(listenPort), 10)
 	srv.Net = network
@@ -330,7 +323,7 @@ func (f *Filter) newServer(listenPort uint16, network string, maxTCPConns uint) 
 	srv.MsgAcceptFunc = f.handleMsgAccept
 	srv.Handler = f
 
-	return srv, nil
+	return srv
 }
 
 func serve(ctx context.Context, logger *zap.Logger, srv *dns.Server) error {
@@ -928,14 +921,14 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 			target = answer.Mx
 		default:
 			// allowed RR type that we don't check
+			emptyTarget = true
+		}
+		if emptyTarget || target == "." {
+			continue
 		}
 
 		ttl := f.clampTTL(h.TTL)
 		h.TTL = ttl
-
-		if emptyTarget || target == "." {
-			continue
-		}
 
 		// restrict the subfilters that can match the target to what
 		// matched the owner name

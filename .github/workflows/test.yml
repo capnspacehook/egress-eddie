@@ -62,8 +62,6 @@ jobs:
       # add to nftables sets which is a privileged operation
       - name: Run binary tests
         run: |
-          set +e
-
           CGO_ENABLED=0 go build -o ./egress-eddie ./cmd/egress-eddie
           go test -tags testassert -c -o egress-eddie.test
           sudo ./egress-eddie.test -binary-tests -enable-ipv6=false -test.timeout 5m -test.v -test.run TestIntegration

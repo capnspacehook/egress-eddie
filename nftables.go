@@ -315,7 +315,7 @@ func newNFTLogDropRule(table *nftables.Table, chain *nftables.Chain, name string
 			&expr.Log{
 				Level: expr.LogLevelWarning,
 				Key:   1<<unix.NFTA_LOG_PREFIX | 1<<unix.NFTA_LOG_LEVEL,
-				Data:  []byte(fmt.Sprintf(logPrefix, name)),
+				Data:  fmt.Appendf(nil, logPrefix, name),
 			},
 			&expr.Verdict{Kind: expr.VerdictDrop},
 		),

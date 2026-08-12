@@ -172,8 +172,7 @@ func main() {
 	// anything of value from the context of an egress-eddie process.
 	numAllowedSyscalls, err := installSeccompFilters()
 	if err != nil {
-		logger.Error("error setting seccomp rules", zap.Error(err))
-		return
+		logger.Fatal("error setting seccomp rules", zap.Error(err))
 	}
 	logger.Info("applied seccomp filters", zap.Int("syscalls.allowed", numAllowedSyscalls))
 

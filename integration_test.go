@@ -291,9 +291,6 @@ func initBinaryFilters(t *testing.T, configStr, ruleset string) {
 	if _, err := exec.LookPath(*eddieBinary); err != nil {
 		t.Fatalf("finding egress eddie binary: %v", err)
 	}
-	if _, err := exec.LookPath("strace"); err != nil {
-		t.Fatalf("finding strace: %v", err)
-	}
 
 	configPath := filepath.Join(t.TempDir(), "config.toml")
 	f, err := os.Create(configPath)
@@ -376,12 +373,12 @@ func initStandardFilters(t *testing.T, configStr, ruleset string) {
 	}
 
 	var wg sync.WaitGroup
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 
 	wg.Go(func() {
 		err = ListenAndFilter(ctx, logger, config, false, true)
 		if err != nil {
-			t.Fatalf("starting filters: %v", err)
+			t.Errorf("starting filters: %v", err)
 		}
 	})
 
