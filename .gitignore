@@ -7,4 +7,7 @@
 *.test
 *.nft
 
-egress-eddie
+dist/
+
+/egress-eddie
+/ee-configgen

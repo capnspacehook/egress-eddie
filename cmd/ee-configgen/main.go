@@ -26,12 +26,14 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -221,19 +223,8 @@ type note struct {
 	sample  string
 }
 
-func main() {
-	if err := run(); err != nil {
-		fmt.Fprintf(os.Stderr, "ee-configgen: %v\n", err)
-		os.Exit(1)
-	}
-}
-
-func run() error {
-	logPath := flag.String("logs", "-", `path to Egress Eddie's JSON log file ("-" for stdin)`)
-	confPath := flag.String("config", "", "path to the current Egress Eddie config to build on top of (optional)")
-	outPath := flag.String("o", "-", `path to write the proposed config to ("-" for stdout)`)
-	flag.Usage = func() {
-		fmt.Fprint(os.Stderr, `ee-configgen proposes an Egress Eddie config from its JSON logs.
+func usage() {
+	fmt.Fprint(os.Stderr, `ee-configgen proposes an Egress Eddie config from its JSON logs.
 
 Usage:
   ee-configgen [-logs FILE] [-config FILE] [-o FILE]
@@ -244,9 +235,37 @@ the traffic you want to allow.
 
 Flags:
 `)
-		flag.PrintDefaults()
+	flag.PrintDefaults()
+	fmt.Fprint(os.Stderr, `
+
+For more information, see https://github.com/capnspacehook/egress-eddie.
+`[1:])
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "ee-configgen: %v\n", err)
+		os.Exit(1)
 	}
+}
+
+func run() error {
+	flag.Usage = usage
+	logPath := flag.String("logs", "-", `path to Egress Eddie's JSON log file ("-" for stdin)`)
+	confPath := flag.String("config", "", "path to the current Egress Eddie config to build on top of (optional)")
+	outPath := flag.String("o", "-", `path to write the proposed config to ("-" for stdout)`)
+	printVersion := flag.Bool("version", false, "print version and build information and exit")
 	flag.Parse()
+
+	if *printVersion {
+		info, ok := debug.ReadBuildInfo()
+		if !ok {
+			return errors.New("build information not found")
+		}
+
+		printVersionInfo(info)
+		return nil
+	}
 
 	// Read logs.
 	var logReader io.Reader
