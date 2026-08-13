@@ -18,6 +18,7 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"codeberg.org/miekg/dns/pkg/pool"
+	"codeberg.org/miekg/dns/svcb"
 	"github.com/google/nftables"
 	"go.uber.org/zap"
 	"golang.org/x/net/netutil"
@@ -36,22 +37,7 @@ const (
 	matchAllSubfilters = nameMatchRes(math.MaxUint64)
 )
 
-// this must be kept up to date with the type switches in validateAnswers
-var (
-	// TODO: allow CNAME in answers only by default, is valid in requests
-	// but unusual, also remove MX from default?
-	allowedRRTypes = []uint16{
-		dns.TypeA,
-		dns.TypeAAAA,
-		dns.TypeCNAME,
-		dns.TypeSRV,
-		dns.TypeHTTPS,
-		dns.TypeSVCB,
-		dns.TypeMX,
-	}
-
-	globalRequestID atomic.Uint64
-)
+var globalRequestID atomic.Uint64
 
 type Filter struct {
 	name                string
@@ -641,17 +627,12 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 	if ri.Opcode != dns.OpcodeQuery {
-		if errGate.stop(fmt.Errorf("question opcode %s is not QUERY", opcodeToString(ri.Opcode))) {
+		if errGate.stop(fmt.Errorf("question opcode %s is not query", opcodeToString(ri.Opcode))) {
 			return ri, 0, errGate
 		}
 	}
 	if ri.Class != dns.ClassINET {
-		if errGate.stop(fmt.Errorf("question class %s is not INET", classToString(ri.Class))) {
-			return ri, 0, errGate
-		}
-	}
-	if !slices.Contains(allowedRRTypes, ri.Type) {
-		if errGate.stop(fmt.Errorf("question type %s is not allowed", rrTypeToString(ri.Type))) {
+		if errGate.stop(fmt.Errorf("question class %s is not inet", classToString(ri.Class))) {
 			return ri, 0, errGate
 		}
 	}
@@ -668,7 +649,15 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 
-	return ri, res, errGate.result()
+	typeRes := f.rrTypeAllowed(ri.Type, res)
+	// don't report an RR type rejection if the domain name isn't allowed
+	if !typeRes.any() && (res.any() || !f.rrTypeAllowed(ri.Type, matchAllSubfilters).any()) {
+		if errGate.stop(fmt.Errorf("disallowed RR type %s for question", rrTypeToString(ri.Type))) {
+			return ri, 0, errGate
+		}
+	}
+
+	return ri, typeRes, errGate.result()
 }
 
 func randomizeRequest(ri *types.RequestInfo, req *dns.Msg, randomizeQCase bool) {
@@ -823,7 +812,7 @@ func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	return nil
 }
 
-func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
+func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
 	errGate := f.newErrorGate()
 	ipsToAllow = make(map[netip.Addr]matchInfo)
 	targetsToAllow = make(map[string]matchInfo)
@@ -836,20 +825,31 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 		}
 		f.logger.Debug("handling answer", zap.String("name", h.Name))
 
-		if h.Class != reqInfo.Class {
-			if errGate.stop(fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(reqInfo.Class))) {
+		if h.Class != ri.Class {
+			if errGate.stop(fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(ri.Class))) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
+
 		ansRRType := dns.RRToType(a)
-		if !slices.Contains(allowedRRTypes, ansRRType) {
+		if ansRRType != ri.Type && ansRRType != dns.TypeCNAME {
+			if errGate.stop(fmt.Errorf("answer RR type does not match request type: %s != %s", rrTypeToString(ansRRType), rrTypeToString(ri.Type))) {
+				return ipsToAllow, targetsToAllow, errGate
+			}
+		}
+
+		ansRes := f.rrTypeAllowed(ansRRType, reqRes)
+		// in permissive mode, don't report an RR type rejection if
+		// the request wasn't allowed and a subfilter allows the
+		// RR type
+		if !ansRes.any() && (!f.permissiveMode || reqRes.any() || !f.rrTypeAllowed(ansRRType, matchAllSubfilters).any()) {
 			if errGate.stop(fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(ansRRType))) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
 
 		ownerName := PrepareDomainName(h.Name)
-		ownerRes, err := f.domainAllowed(ownerName, reqRes)
+		ownerRes, err := f.domainAllowed(ownerName, ansRes)
 		if err != nil {
 			if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
 				return ipsToAllow, targetsToAllow, errGate
@@ -858,18 +858,21 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 		// if the owner name is a target from a previously allowed RR
 		// it's safe to allow it
 		if mi, ok := targetsToAllow[ownerName]; ok {
-			ownerRes = ownerRes.or(mi.res)
+			ownerRes = ownerRes.or(mi.res & ansRes)
 			f.logger.Debug("using match result for allowed target", zap.String("name", h.Name), zap.Uint64("matchRes", uint64(ownerRes)))
 		}
-		if !ownerRes.any() {
+		// in permissive mode, don't report a name rejection if
+		// the request wasn't allowed and a subfilter allows the
+		// name
+		if !ownerRes.any() && err == nil && (!f.permissiveMode || reqRes.any() || !f.nameAllowedByAny(ownerName)) {
 			if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
 
 		// ensure all target answers are allowed
-		// types here must match allowedRRTypes slice
 		var emptyTarget bool
+		var validateOnly bool
 		var target string
 		switch answer := a.(type) {
 		case *dns.A:
@@ -914,13 +917,27 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 		case *dns.SRV:
 			target = answer.Target
 		case *dns.HTTPS:
+			stripSVCB(&answer.SVCB)
 			target = answer.Target
 		case *dns.SVCB:
+			stripSVCB(answer)
 			target = answer.Target
 		case *dns.MX:
 			target = answer.Mx
+		case *dns.NS:
+			target = answer.Ns
+			// don't add nameservers as allowed targets to query
+			validateOnly = true
+		case *dns.SOA:
+			if err := f.stripSOA(answer, ri.Name, true); err != nil {
+				if errGate.stop(err) {
+					return ipsToAllow, targetsToAllow, errGate
+				}
+			}
+			emptyTarget = true
 		default:
-			// allowed RR type that we don't check
+			// allowed RR type that we don't have any specific
+			// checks for
 			emptyTarget = true
 		}
 
@@ -941,15 +958,36 @@ func (f *Filter) validateAnswers(reqInfo types.RequestInfo, resp *dns.Msg, reqRe
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
-		if !targetRes.any() && err == nil {
+		// in permissive mode, don't report a target rejection if
+		// the request wasn't allowed and a subfilter allows the
+		// target
+		if !targetRes.any() && err == nil && (!f.permissiveMode || reqRes.any() || !f.nameAllowedByAny(target)) {
 			if errGate.stop(fmt.Errorf("target domain name %q in answer is not allowed", target)) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
-		addMatch(f.logger, targetsToAllow, PrepareDomainName(target), matchInfo{targetRes, ttl})
+		if !validateOnly {
+			addMatch(f.logger, targetsToAllow, PrepareDomainName(target), matchInfo{targetRes, ttl})
+		}
 	}
 
 	return ipsToAllow, targetsToAllow, errGate.result()
+}
+
+func (f *Filter) nameAllowedByAny(name string) bool {
+	res, err := f.domainNameAllowed(name, matchAllSubfilters, true)
+	return err == nil && res.any()
+}
+
+func (f *Filter) rrTypeAllowed(rrType uint16, restrictRes nameMatchRes) nameMatchRes {
+	var res nameMatchRes
+	for i, sf := range f.subFilters {
+		if restrictRes.get(i) && slices.Contains(sf.opts.allowedRRTypes, rrType) {
+			res.set(i)
+		}
+	}
+
+	return res
 }
 
 // domainAllowed checks if a domain name from a question or an owner
@@ -1151,26 +1189,59 @@ func (f *Filter) stripResponse(ri types.RequestInfo, resp *dns.Msg) {
 	strippedNS := make([]dns.RR, 0, len(resp.Ns))
 	for _, rr := range resp.Ns {
 		// skip any non-SOA records, SOA records that have a different
-		// class than the request, and SOA records that aren't an
-		// ancestor of the request's question name
+		// class than the request
 		soa, ok := rr.(*dns.SOA)
-		if !ok || soa.Hdr.Class != ri.Class || !dnsutil.IsBelow(soa.Hdr.Name, qname) {
+		if !ok || soa.Hdr.Class != ri.Class {
+			continue
+		}
+		// skip SOA records that aren't an ancestor of the request's
+		// question name
+		if err := f.stripSOA(soa, qname, false); err != nil {
 			continue
 		}
 
-		soa.Hdr.TTL = f.clampTTL(soa.Hdr.TTL)
-		soa.Minttl = f.clampTTL(soa.Minttl)
-
-		// zero out the SOA fields that should not be required for
-		// normal usage; they can be used as a covert channel as well
-		soa.Ns = "."
-		soa.Mbox = "."
-		soa.Serial = 0
-		soa.Refresh = 0
-		soa.Retry = 0
-		soa.Expire = 0
-
-		strippedNS = append(strippedNS, rr)
+		strippedNS = append(strippedNS, soa)
 	}
 	resp.Ns = slices.Clip(strippedNS)
+}
+
+// stripSOA removes all fields from a SOA record that are not required for
+// normal usage.
+func (f *Filter) stripSOA(s *dns.SOA, qname string, keepSerial bool) error {
+	if !dnsutil.IsBelow(s.Hdr.Name, qname) {
+		return fmt.Errorf("SOA owner name %s is not below %s question name", s.Hdr.Name, qname)
+	}
+
+	s.Hdr.TTL = f.clampTTL(s.Hdr.TTL)
+	s.Minttl = f.clampTTL(s.Minttl)
+
+	// zero out the SOA fields that should not be required for
+	// normal usage; they can be used as a covert channel as well
+	s.Ns = "."
+	s.Mbox = "."
+	s.Refresh = 0
+	s.Retry = 0
+	s.Expire = 0
+
+	if !keepSerial {
+		s.Serial = 0
+	}
+
+	return nil
+}
+
+// stripSVCB removes all IP hints from a SVCB record. We don't validate
+// or allow IP hints so it can only be a source of confusion for clients.
+func stripSVCB(s *dns.SVCB) {
+	pairs := make([]svcb.Pair, 0, len(s.Value))
+	for _, pair := range s.Value {
+		switch svcb.PairToKey(pair) {
+		case svcb.KeyIPv4Hint:
+		case svcb.KeyIPv6Hint:
+		default:
+			pairs = append(pairs, pair)
+		}
+	}
+
+	s.Value = pairs
 }

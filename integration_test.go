@@ -68,6 +68,13 @@ allowedTargets = [
 
 	"aspmx.*.google.com",
 	"alt[1-4].aspmx.*.google.com",
+]
+allowedRRs = [
+	"A",
+	"AAAA",
+	"CNAME",
+	"SRV",
+	"MX",
 ]`
 
 	initFilters(

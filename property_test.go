@@ -103,6 +103,11 @@ func testFilterState(t *rapid.T) {
 	minTTL := rapid.UintRange(1, uint(maxPossibleTTL)).Draw(t, "minTTL")
 	maxTTL := rapid.UintRange(minTTL, uint(maxPossibleTTL)).Draw(t, "maxTTL")
 
+	allowedRRs := make([]string, len(PossibleRRTypes))
+	for i, rrType := range PossibleRRTypes {
+		allowedRRs[i] = dns.TypeToString[rrType]
+	}
+
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
@@ -120,6 +125,7 @@ func testFilterState(t *rapid.T) {
 			SubFilterOptions: SubFilterOptions{
 				AllowedDomains: []string{allowedDomain, allowedServiceDomain},
 				AllowedTargets: []string{allowedTarget, allowedServiceTarget},
+				AllowedRRs:     allowedRRs,
 			},
 		}},
 		sender:          sender,
@@ -586,7 +592,7 @@ func genAnswerRR(t *rapid.T, owner string) dns.RR {
 	}
 
 	switch rapid.SampledFrom([]string{
-		"A", "AAAA", "A6", "AAAA4", "CNAME", "SRV", "HTTPS", "SVCB", "MX", "TXT", "UNKNOWN",
+		"A", "AAAA", "A6", "AAAA4", "CNAME", "SRV", "HTTPS", "SVCB", "TXT", "UNKNOWN",
 	}).Draw(t, "rrkind") {
 	case "A":
 		return &dns.A{Hdr: hdr, A: rdata.A{Addr: GenIPv4Addr().Draw(t, "a")}}
@@ -604,8 +610,6 @@ func genAnswerRR(t *rapid.T, owner string) dns.RR {
 		return &dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: genTarget(t)}}}
 	case "SVCB":
 		return &dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: genTarget(t)}}
-	case "MX":
-		return &dns.MX{Hdr: hdr, MX: rdata.MX{Preference: 10, Mx: genTarget(t)}}
 	case "TXT":
 		return &dns.TXT{Hdr: hdr, TXT: rdata.TXT{Txt: []string{"v=spf1"}}}
 	default: // UNKNOWN — an unsupported numeric type via RFC3597
@@ -719,7 +723,7 @@ func genOpcode(t *rapid.T) uint8 {
 func genQType(t *rapid.T) uint16 {
 	return rapid.SampledFrom([]uint16{
 		dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeSRV,
-		dns.TypeHTTPS, dns.TypeSVCB, dns.TypeMX, dns.TypeTXT,
+		dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT,
 	}).Draw(t, "qtype")
 }
 

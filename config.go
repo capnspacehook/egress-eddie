@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"codeberg.org/miekg/dns"
 	"github.com/BurntSushi/toml"
 	"github.com/capnspacehook/glob"
 	"github.com/capnspacehook/glob/syntax/lexer"
@@ -31,6 +32,23 @@ const (
 
 	// the kernel checks 128 - 1, and nftables appends a null byte
 	NF_LOG_PREFIXLEN = 128 - 2
+)
+
+var (
+	defaultAllowedRRTypes = []uint16{
+		dns.TypeA,
+		dns.TypeAAAA,
+		dns.TypeCNAME,
+	}
+	PossibleRRTypes = slices.Concat(defaultAllowedRRTypes, []uint16{
+		dns.TypeSRV,
+		dns.TypeHTTPS,
+		dns.TypeSVCB,
+		dns.TypeNS,
+		dns.TypeSOA,
+		dns.TypeMX,
+		dns.TypeTXT,
+	})
 )
 
 type Config struct {
@@ -149,9 +167,13 @@ type SubFilterOptions struct {
 	// requests and upstream responses. "Targets" in this context are
 	// what is in CNAME/SRV/HTTPS/SVCB answers.
 	AllowedTargets []string `toml:"allowedTargets,omitempty"`
+	// AllowedRRs is a list of DNS resource record types that are
+	// allowed to be in requests and upstream responses.
+	AllowedRRs []string `toml:"allowedRRs,omitempty"`
 
 	allowedDomainMatchers []glob.Glob
 	allowedTargetMatchers []glob.Glob
+	allowedRRTypes        []uint16
 }
 
 type disallowedAction uint8
@@ -427,6 +449,27 @@ func checkConfig(config *Config) error {
 				}
 				if containsAfter(subFilterOpt.AllowedTargets, name, k) {
 					return fmt.Errorf("filter %q: allowed target name %q is specified more than once", setName, name)
+				}
+			}
+
+			if len(subFilterOpt.AllowedRRs) == 0 {
+				subFilterOpt.allowedRRTypes = defaultAllowedRRTypes
+			} else {
+				subFilterOpt.allowedRRTypes = make([]uint16, len(subFilterOpt.AllowedRRs))
+				for k, rrName := range subFilterOpt.AllowedRRs {
+					rrType, ok := dns.StringToType[strings.ToUpper(rrName)]
+					if !ok {
+						return fmt.Errorf("filter %q: allowed RR type %q is invalid", setName, rrName)
+					}
+					if !slices.Contains(PossibleRRTypes, rrType) {
+						return fmt.Errorf("filter %q: allowed RR type %q is not supported", setName, rrName)
+					}
+
+					if slices.Contains(subFilterOpt.allowedRRTypes[:k], rrType) {
+						return fmt.Errorf("filter %q: allowed RR type %q is specified more than once", setName, rrName)
+					}
+
+					subFilterOpt.allowedRRTypes[k] = rrType
 				}
 			}
 

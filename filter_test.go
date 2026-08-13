@@ -137,7 +137,8 @@ func testAnswerHandling(t *rapid.T) {
 	subOpts := make([]SubFilterOptions, numSubFilters)
 	for i := range numSubFilters {
 		subOpts[i] = SubFilterOptions{
-			Name: strconv.Itoa(i),
+			Name:       strconv.Itoa(i),
+			AllowedRRs: drawAllowedRRs(t),
 		}
 		// ensure at least one subfilter is not allowing all domains
 		if i != 0 && rapid.IntRange(0, 4).Draw(t, "allowAllDomains") == 0 {
@@ -148,12 +149,12 @@ func testAnswerHandling(t *rapid.T) {
 		numAllowedDomains := rapid.IntRange(1, 5).Draw(t, "numAllowedDomains")
 		subOpts[i].AllowedDomains = make([]string, numAllowedDomains)
 		for j := range numAllowedDomains {
-			subOpts[i].AllowedDomains[j] = genAllowedName(t, i, subOpts[i].AllowedDomains, subOpts, false)
+			subOpts[i].AllowedDomains[j] = drawAllowedName(t, i, subOpts[i].AllowedDomains, subOpts, false)
 		}
 		numAllowedTargets := rapid.IntRange(1, 5).Draw(t, "numAllowedTargets")
 		subOpts[i].AllowedTargets = make([]string, numAllowedTargets)
 		for j := range numAllowedTargets {
-			subOpts[i].AllowedTargets[j] = genAllowedName(t, i, subOpts[i].AllowedTargets, subOpts, true)
+			subOpts[i].AllowedTargets[j] = drawAllowedName(t, i, subOpts[i].AllowedTargets, subOpts, true)
 		}
 	}
 
@@ -190,7 +191,7 @@ func testAnswerHandling(t *rapid.T) {
 	f := filters[0]
 
 	var req *dns.Msg
-	qType := rapid.SampledFrom(allowedRRTypes).Draw(t, "qType")
+	qType := rapid.SampledFrom(PossibleRRTypes).Draw(t, "qType")
 	if rapid.IntRange(0, 9).Draw(t, "reqMatches") != 0 {
 		sf := rapid.SampledFrom(subOpts).Filter(func(sfo SubFilterOptions) bool {
 			return !sfo.AllowAllDomains
@@ -204,18 +205,18 @@ func testAnswerHandling(t *rapid.T) {
 	reqInfo, combinedReqRes, err := f.validateRequest(req)
 	// ignore errors about domain names not being allowed
 	// TODO: return concrete error type here to check
-	if err != nil && !strings.Contains(err.Error(), "domain name ") {
+	if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
 		t.Fatalf("validating request: %v", err)
 	}
 
-	resp, respIPs := genResponse(t, req, subOpts)
+	resp, respIPs := drawResponse(t, req, subOpts)
 	if *testDebugLogging {
 		t.Logf("config:\n%s\n\nrequest:\n%s\n\nresponse:\n%s", config, req, resp)
 	}
 
 	t.Log("validating response with all subfilters")
 	combinedIPs, _, err := f.validateResponse(reqInfo, resp, combinedReqRes, false)
-	if err != nil && !strings.Contains(err.Error(), "domain name ") {
+	if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
 		t.Fatalf("validating response: %v", err)
 	}
 
@@ -232,6 +233,19 @@ func testAnswerHandling(t *rapid.T) {
 			if me.res.get(i) && !combinedReqRes.get(i) {
 				t.Errorf("IP %s is allowed by subfilter %d but not by the request", ip, i)
 			}
+			if !me.res.get(i) {
+				continue
+			}
+
+			if ip.Is4() && !slices.Contains(subOpts[i].allowedRRTypes, dns.TypeA) {
+				t.Errorf("IPv4 IP %s allowed by subfilter %d but A RRs are not allowed", ip, i)
+			} else if ip.Is6() && !slices.Contains(subOpts[i].allowedRRTypes, dns.TypeAAAA) {
+				t.Errorf("IPv6 IP %s allowed by subfilter %d but AAAA RRs are not allowed", ip, i)
+			}
+			if !slices.Contains(subOpts[i].allowedRRTypes, qType) {
+				t.Errorf("IP %s allowed by subfilter %d but question type %s is not allowed",
+					ip, i, rrTypeToString(qType))
+			}
 		}
 	}
 
@@ -247,12 +261,12 @@ func testAnswerHandling(t *rapid.T) {
 
 		reqInfo, reqRes, err := f.validateRequest(req)
 		// ignore errors about domain names not being allowed
-		if err != nil && !strings.Contains(err.Error(), "domain name ") {
+		if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
 			t.Fatalf("validating request: %v", err)
 		}
 		t.Logf("validating response with subfilter %d", i)
 		ips, _, err := f.validateResponse(reqInfo, resp, reqRes, false)
-		if err != nil && !strings.Contains(err.Error(), "domain name ") {
+		if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
 			t.Fatalf("validating response: %v", err)
 		}
 
@@ -281,7 +295,7 @@ func testAnswerHandling(t *rapid.T) {
 	}
 }
 
-func genAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []SubFilterOptions, target bool) string {
+func drawAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []SubFilterOptions, target bool) string {
 	t.Helper()
 
 	filter := func(s string) bool {
@@ -306,20 +320,39 @@ func genAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []S
 	return GenLowerDomainName().Filter(filter).Draw(t, "allowedName")
 }
 
-func genResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns.Msg, []netip.Addr) {
+func drawAllowedRRs(t *rapid.T) []string {
+	numAllowedRRs := rapid.IntRange(1, 3).Draw(t, "numAllowedRRs")
+	allowedRRTypes := make([]uint16, numAllowedRRs)
+	for i := range numAllowedRRs {
+		allowedRRTypes[i] = rapid.SampledFrom(PossibleRRTypes).Filter(func(r uint16) bool {
+			return !slices.Contains(allowedRRTypes, r)
+		}).Draw(t, "rrType")
+	}
+
+	allowedRRs := make([]string, numAllowedRRs)
+	for i, rrType := range allowedRRTypes {
+		allowedRRs[i] = dns.TypeToString[rrType]
+	}
+
+	return allowedRRs
+}
+
+func drawResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns.Msg, []netip.Addr) {
 	resp := dnsutil.SetReply(new(dns.Msg), req)
 	var ips []netip.Addr
 
 	numAnswers := rapid.IntRange(0, 5).Draw(t, "numAnswers")
 	resp.Answer = make([]dns.RR, numAnswers)
 	for i := range numAnswers {
-		rrType := rapid.SampledFrom(allowedRRTypes).Draw(t, "rrType")
+		rrType := dns.RRToType(req.Question[0])
+		if rapid.IntRange(0, 2).Draw(t, "useCNAME") == 0 {
+			rrType = dns.TypeCNAME
+		}
 		rr := dns.TypeToRR[rrType]()
-		rr.Header().Name = genAnswerName(t, subFilters, false)
+		rr.Header().Name = drawAnswerName(t, subFilters, false)
 		rr.Header().TTL = rapid.Uint32Range(0, 100_000).Draw(t, "ttl")
 		rr.Header().Class = dns.ClassINET
 
-		// TODO: add correct prefix labels
 		switch ans := rr.(type) {
 		case *dns.A:
 			addr := GenIPv4Addr().Draw(t, "a")
@@ -330,15 +363,18 @@ func genResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns.
 			ans.AAAA.Addr = addr
 			ips = append(ips, addr)
 		case *dns.CNAME:
-			ans.CNAME.Target = genAnswerName(t, subFilters, true)
+			ans.CNAME.Target = drawAnswerName(t, subFilters, true)
 		case *dns.SRV:
-			ans.SRV.Target = genAnswerName(t, subFilters, true)
+			ans.SRV.Target = drawAnswerName(t, subFilters, true)
 		case *dns.HTTPS:
-			ans.SVCB.SVCB = rdata.SVCB{Target: genAnswerName(t, subFilters, true)}
+			ans.SVCB.SVCB = rdata.SVCB{Target: drawAnswerName(t, subFilters, true)}
 		case *dns.SVCB:
-			ans.SVCB.Target = genAnswerName(t, subFilters, true)
+			ans.SVCB.Target = drawAnswerName(t, subFilters, true)
+		case *dns.NS:
+		case *dns.SOA:
 		case *dns.MX:
-			ans.MX.Mx = genAnswerName(t, subFilters, true)
+			ans.MX.Mx = drawAnswerName(t, subFilters, true)
+		case *dns.TXT:
 		default:
 			t.Fatalf("unexpected RR type %T", ans)
 		}
@@ -349,7 +385,7 @@ func genResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns.
 	return resp, ips
 }
 
-func genAnswerName(t *rapid.T, subFilters []SubFilterOptions, target bool) string {
+func drawAnswerName(t *rapid.T, subFilters []SubFilterOptions, target bool) string {
 	t.Helper()
 
 	if rapid.Bool().Draw(t, "drawOverlappingName") {
@@ -470,8 +506,8 @@ func TestPermissiveMode(t *testing.T) {
 				logMsg:    "response rejected",
 				reasons: []string{
 					"additional records present in request",
+					"disallowed RR type txt for question",
 					`domain name "` + disallowedDomain,
-					"question type txt is not allowed",
 				},
 			},
 		},
