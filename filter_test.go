@@ -202,10 +202,17 @@ func testAnswerHandling(t *rapid.T) {
 		req = dns.NewMsg(GenDomainName().Draw(t, "domain"), qType)
 	}
 
-	reqInfo, combinedReqRes, err := f.validateRequest(req)
-	if err != nil && !expectedAnswerErr(err) {
-		t.Fatalf("validating request: %v", err)
+	reqInfo, combinedReqRes, valReqErr := f.validateRequest(req)
+	if valReqErr != nil && !expectedAnswerErr(valReqErr) {
+		t.Fatalf("validating request: %v", valReqErr)
 	}
+	// enforcing or permissive mode should not affect whether a request
+	// is approved or not
+	f.permissiveMode = !permissive
+	if _, _, diffModeErr := f.validateRequest(req); errsDisagree(valReqErr, diffModeErr) {
+		t.Fatalf("validating request with different modes disagrees: %v != %v", valReqErr, diffModeErr)
+	}
+	f.permissiveMode = permissive
 
 	resp, respIPs := drawResponse(t, req, subOpts)
 	if *testDebugLogging {
@@ -213,9 +220,25 @@ func testAnswerHandling(t *rapid.T) {
 	}
 
 	t.Log("validating response with all subfilters")
-	combinedIPs, _, err := f.validateResponse(reqInfo, resp, combinedReqRes, false)
-	if err != nil && !expectedAnswerErr(err) {
-		t.Fatalf("validating response: %v", err)
+	combinedIPs, _, valRespErr := f.validateResponse(reqInfo, resp, combinedReqRes, false)
+	if valRespErr != nil && !expectedAnswerErr(valRespErr) {
+		t.Fatalf("validating response: %v", valRespErr)
+	}
+	// if in enforcing mode the request was rejected the match result
+	// matching no subfilters should cause any response to be rejected
+	if !permissive && valReqErr != nil && valRespErr == nil && len(resp.Answer) > 0 {
+		t.Fatalf("request was rejected but response was not; validateRequest returned %v", valReqErr)
+	}
+
+	// if the request was not rejected enforcing and permissive modes
+	// should agree on whether the response should be allowed
+	if valReqErr == nil {
+		f.permissiveMode = !permissive
+		_, _, diffModeErr := f.validateResponse(reqInfo, resp, combinedReqRes, false)
+		if errsDisagree(valRespErr, diffModeErr) {
+			t.Fatalf("validating response with different modes disagrees: %v != %v", valRespErr, diffModeErr)
+		}
+		f.permissiveMode = permissive
 	}
 
 	// all allowed IPs should be IPs in the response and only be allowed
@@ -308,6 +331,10 @@ func expectedAnswerErr(err error) bool {
 	}
 
 	return false
+}
+
+func errsDisagree(err1, err2 error) bool {
+	return (err1 == nil && err2 != nil) || (err1 != nil && err2 == nil)
 }
 
 func drawAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []SubFilterOptions, target bool) string {

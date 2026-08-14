@@ -647,32 +647,26 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, matchResul
 		}
 	}
 
-	// if we're in permissive mode check the domain against all subfilters
-	// so that we can accurately report if the domain was rejected by all
-	// subfilters when the RR type is also rejected; otherwise when the
-	// RR type is rejected the domain will always be reported as rejected
-	// no matter if it matched any subfilters or not
-	domainRestrictRes := typeRes
-	if f.permissiveMode {
-		domainRestrictRes = matchAllSubfilters
-	}
-	res, err := f.domainAllowed(ri.Name, domainRestrictRes)
+	domainRes, err := f.domainAllowed(ri.Name, matchAllSubfilters)
 	if err != nil {
 		if errGate.stop(fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)) {
 			return ri, 0, errGate
 		}
 	}
-	if !res.any() && err == nil {
+	if !domainRes.any() && err == nil {
 		if errGate.stop(fmt.Errorf("domain name %q in question is not allowed", ri.Name)) {
 			return ri, 0, errGate
 		}
 	}
 
-	// narrow the match result down to what subfilters allow both the
-	// domain and RR type if we're in permissive mode to avoid checking
-	// answers against subfilters we know won't match
-	if f.permissiveMode {
-		res = f.rrTypeAllowed(ri.Type, res)
+	// if no subfilters both allow the RR type and domain report the
+	// RR type as the reason; also avoid reporting a rejected RR type
+	// twice in permissive mode
+	res := typeRes & domainRes
+	if !res.any() && typeRes.any() && domainRes.any() {
+		if errGate.stop(fmt.Errorf("disallowed RR type %s for question", rrTypeToString(ri.Type))) {
+			return ri, 0, errGate
+		}
 	}
 
 	return ri, res, errGate.result()
