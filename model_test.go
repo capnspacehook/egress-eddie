@@ -145,7 +145,7 @@ func (m *model) requestOutcome(t *rapid.T, req *dns.Msg) (reaches bool, oc outco
 		return false, outActionRcode
 	}
 	qtype := dns.RRToType(q)
-	if !slices.Contains(PossibleRRTypes, qtype) {
+	if !slices.Contains(possibleRRTypes, qtype) {
 		t.Logf("request question type %s is not allowed", rrTypeToString(qtype))
 		return false, outActionRcode
 	}
@@ -268,7 +268,7 @@ func (m *model) answersValid(t *rapid.T, req *dns.Msg, answers []dns.RR) bool {
 			return false
 		}
 		ansRRType := dns.RRToType(a)
-		if !slices.Contains(PossibleRRTypes, ansRRType) {
+		if !slices.Contains(possibleRRTypes, ansRRType) {
 			t.Logf("disallowed RR type %s for answer", rrTypeToString(ansRRType))
 			return false
 		}

@@ -34,7 +34,7 @@ import (
 const (
 	listPortSetName = "ee-listen-ports"
 
-	matchAllSubfilters = nameMatchRes(math.MaxUint64)
+	matchAllSubfilters = matchResult(math.MaxUint64)
 )
 
 var globalRequestID atomic.Uint64
@@ -559,26 +559,26 @@ func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dn
 	return resp, f.finalError(errGate)
 }
 
-type nameMatchRes uint64
+type matchResult uint64
 
-func (n *nameMatchRes) set(i int) {
+func (n *matchResult) set(i int) {
 	*n |= 1 << uint(i)
 }
 
-func (n nameMatchRes) get(i int) bool {
+func (n matchResult) get(i int) bool {
 	return n&(1<<uint(i)) != 0
 }
 
-func (n nameMatchRes) or(o nameMatchRes) nameMatchRes {
+func (n matchResult) or(o matchResult) matchResult {
 	return n | o
 }
 
-func (n nameMatchRes) any() bool {
+func (n matchResult) any() bool {
 	return n != 0
 }
 
 type matchInfo struct {
-	res nameMatchRes
+	res matchResult
 	ttl uint32
 }
 
@@ -591,7 +591,7 @@ func addMatch[T comparable](logger *zap.Logger, a map[T]matchInfo, v T, mi match
 	logger.Debug("added match", zap.Any("value", v), zap.Uint64("matchRes", uint64(mi.res)))
 }
 
-func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchRes, error) {
+func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, matchResult, error) {
 	if len(dnsMsg.Question) == 0 {
 		return types.RequestInfo{}, 0, fmt.Errorf("%w: no questions in request", errMalformed)
 	} else if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
@@ -637,7 +637,26 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 
-	res, err := f.domainAllowed(ri.Name, matchAllSubfilters)
+	// check the RR type first so that in enforcing mode if a request
+	// has both a domain and RR type that are rejected the RR type is
+	// reported as that will be more useful
+	typeRes := f.rrTypeAllowed(ri.Type, matchAllSubfilters)
+	if !typeRes.any() {
+		if errGate.stop(fmt.Errorf("disallowed RR type %s for question", rrTypeToString(ri.Type))) {
+			return ri, 0, errGate
+		}
+	}
+
+	// if we're in permissive mode check the domain against all subfilters
+	// so that we can accurately report if the domain was rejected by all
+	// subfilters when the RR type is also rejected; otherwise when the
+	// RR type is rejected the domain will always be reported as rejected
+	// no matter if it matched any subfilters or not
+	domainRestrictRes := typeRes
+	if f.permissiveMode {
+		domainRestrictRes = matchAllSubfilters
+	}
+	res, err := f.domainAllowed(ri.Name, domainRestrictRes)
 	if err != nil {
 		if errGate.stop(fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)) {
 			return ri, 0, errGate
@@ -649,15 +668,14 @@ func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, nameMatchR
 		}
 	}
 
-	typeRes := f.rrTypeAllowed(ri.Type, res)
-	// don't report an RR type rejection if the domain name isn't allowed
-	if !typeRes.any() && (res.any() || !f.rrTypeAllowed(ri.Type, matchAllSubfilters).any()) {
-		if errGate.stop(fmt.Errorf("disallowed RR type %s for question", rrTypeToString(ri.Type))) {
-			return ri, 0, errGate
-		}
+	// narrow the match result down to what subfilters allow both the
+	// domain and RR type if we're in permissive mode to avoid checking
+	// answers against subfilters we know won't match
+	if f.permissiveMode {
+		res = f.rrTypeAllowed(ri.Type, res)
 	}
 
-	return ri, typeRes, errGate.result()
+	return ri, res, errGate.result()
 }
 
 func randomizeRequest(ri *types.RequestInfo, req *dns.Msg, randomizeQCase bool) {
@@ -733,7 +751,7 @@ func prepareForwardRequest(req *dns.Msg, udp bool) error {
 	return nil
 }
 
-func (f *Filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes, udpUpstream bool) (map[netip.Addr]matchInfo, map[string]matchInfo, error) {
+func (f *Filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, reqRes matchResult, udpUpstream bool) (map[netip.Addr]matchInfo, map[string]matchInfo, error) {
 	errGate := f.newErrorGate()
 
 	// validate the response and compare it to the request
@@ -812,7 +830,7 @@ func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 	return nil
 }
 
-func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes nameMatchRes) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
+func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes matchResult) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
 	errGate := f.newErrorGate()
 	ipsToAllow = make(map[netip.Addr]matchInfo)
 	targetsToAllow = make(map[string]matchInfo)
@@ -979,8 +997,8 @@ func (f *Filter) nameAllowedByAny(name string) bool {
 	return err == nil && res.any()
 }
 
-func (f *Filter) rrTypeAllowed(rrType uint16, restrictRes nameMatchRes) nameMatchRes {
-	var res nameMatchRes
+func (f *Filter) rrTypeAllowed(rrType uint16, restrictRes matchResult) matchResult {
+	var res matchResult
 	for i, sf := range f.subFilters {
 		if restrictRes.get(i) && slices.Contains(sf.opts.allowedRRTypes, rrType) {
 			res.set(i)
@@ -992,13 +1010,13 @@ func (f *Filter) rrTypeAllowed(rrType uint16, restrictRes nameMatchRes) nameMatc
 
 // domainAllowed checks if a domain name from a question or an owner
 // name from an answer is allowed by the filter.
-func (f *Filter) domainAllowed(domain string, restrictRes nameMatchRes) (nameMatchRes, error) {
+func (f *Filter) domainAllowed(domain string, restrictRes matchResult) (matchResult, error) {
 	return f.domainNameAllowed(domain, restrictRes, false)
 }
 
 // targetAllowed checks if a domain name from specific answer RRs that
 // specify targets is allowed by the filter.
-func (f *Filter) targetAllowed(target string, restrictRes nameMatchRes) (nameMatchRes, error) {
+func (f *Filter) targetAllowed(target string, restrictRes matchResult) (matchResult, error) {
 	// allow root labels, they're used in HTTPS and other RRs and are
 	// harmless to allow
 	if target == "." {
@@ -1008,7 +1026,7 @@ func (f *Filter) targetAllowed(target string, restrictRes nameMatchRes) (nameMat
 	return f.domainNameAllowed(target, restrictRes, true)
 }
 
-func (f *Filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTarget bool) (nameMatchRes, error) {
+func (f *Filter) domainNameAllowed(domain string, restrictRes matchResult, isTarget bool) (matchResult, error) {
 	lowerDomain := PrepareDomainName(domain)
 	err := ValidDomainName(lowerDomain)
 	if err != nil {
@@ -1031,7 +1049,7 @@ func (f *Filter) domainNameAllowed(domain string, restrictRes nameMatchRes, isTa
 	return res, nil
 }
 
-func (f *Filter) matchName(name string, restrictRes, res nameMatchRes, target bool) nameMatchRes {
+func (f *Filter) matchName(name string, restrictRes, res matchResult, target bool) matchResult {
 	for i, sf := range f.subFilters {
 		if !restrictRes.get(i) {
 			continue
@@ -1064,7 +1082,7 @@ func (f *Filter) clampTTL(secs uint32) uint32 {
 // handleAnswers allows IPs and domains in answers of a DNS response;
 // this should not be called until the DNS response is fully validated.
 // TODO: add matched domains in comments
-func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, reqRes nameMatchRes) error {
+func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, reqRes matchResult) error {
 	if len(ipsToAllow) == 0 {
 		f.addAllowedTargets(targetsToAllow)
 		return nil
@@ -1209,7 +1227,7 @@ func (f *Filter) stripResponse(ri types.RequestInfo, resp *dns.Msg) {
 // normal usage.
 func (f *Filter) stripSOA(s *dns.SOA, qname string, keepSerial bool) error {
 	if !dnsutil.IsBelow(s.Hdr.Name, qname) {
-		return fmt.Errorf("SOA owner name %s is not below %s question name", s.Hdr.Name, qname)
+		return fmt.Errorf("SOA owner name %q is not below %q question name", s.Hdr.Name, qname)
 	}
 
 	s.Hdr.TTL = f.clampTTL(s.Hdr.TTL)

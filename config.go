@@ -40,7 +40,7 @@ var (
 		dns.TypeAAAA,
 		dns.TypeCNAME,
 	}
-	PossibleRRTypes = slices.Concat(defaultAllowedRRTypes, []uint16{
+	possibleRRTypes = slices.Concat(defaultAllowedRRTypes, []uint16{
 		dns.TypeSRV,
 		dns.TypeHTTPS,
 		dns.TypeSVCB,
@@ -49,7 +49,40 @@ var (
 		dns.TypeMX,
 		dns.TypeTXT,
 	})
+
+	errUnknownRRType     = errors.New("is invalid")
+	errUnsupportedRRType = errors.New("is not supported")
 )
+
+func lookupRR(name string) (uint16, error) {
+	rrType, ok := dns.StringToType[strings.ToUpper(name)]
+	if !ok {
+		return 0, errUnknownRRType
+	}
+	if !slices.Contains(possibleRRTypes, rrType) {
+		return 0, errUnsupportedRRType
+	}
+
+	return rrType, nil
+}
+
+func SupportedRR(name string) (string, bool) {
+	rrType, err := lookupRR(name)
+	if err != nil {
+		return "", false
+	}
+
+	return dns.TypeToString[rrType], true
+}
+
+func DefaultAllowedRRs() []string {
+	names := make([]string, len(defaultAllowedRRTypes))
+	for i, rrType := range defaultAllowedRRTypes {
+		names[i] = dns.TypeToString[rrType]
+	}
+
+	return names
+}
 
 type Config struct {
 	// TableName is the name of the nftables table to search for or
@@ -457,12 +490,9 @@ func checkConfig(config *Config) error {
 			} else {
 				subFilterOpt.allowedRRTypes = make([]uint16, len(subFilterOpt.AllowedRRs))
 				for k, rrName := range subFilterOpt.AllowedRRs {
-					rrType, ok := dns.StringToType[strings.ToUpper(rrName)]
-					if !ok {
-						return fmt.Errorf("filter %q: allowed RR type %q is invalid", setName, rrName)
-					}
-					if !slices.Contains(PossibleRRTypes, rrType) {
-						return fmt.Errorf("filter %q: allowed RR type %q is not supported", setName, rrName)
+					rrType, err := lookupRR(rrName)
+					if err != nil {
+						return fmt.Errorf("filter %q: allowed RR type %q %w", setName, rrName, err)
 					}
 
 					if slices.Contains(subFilterOpt.allowedRRTypes[:k], rrType) {

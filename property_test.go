@@ -103,8 +103,8 @@ func testFilterState(t *rapid.T) {
 	minTTL := rapid.UintRange(1, uint(maxPossibleTTL)).Draw(t, "minTTL")
 	maxTTL := rapid.UintRange(minTTL, uint(maxPossibleTTL)).Draw(t, "maxTTL")
 
-	allowedRRs := make([]string, len(PossibleRRTypes))
-	for i, rrType := range PossibleRRTypes {
+	allowedRRs := make([]string, len(possibleRRTypes))
+	for i, rrType := range possibleRRTypes {
 		allowedRRs[i] = dns.TypeToString[rrType]
 	}
 
@@ -592,7 +592,7 @@ func genAnswerRR(t *rapid.T, owner string) dns.RR {
 	}
 
 	switch rapid.SampledFrom([]string{
-		"A", "AAAA", "A6", "AAAA4", "CNAME", "SRV", "HTTPS", "SVCB", "TXT", "UNKNOWN",
+		"A", "AAAA", "A6", "AAAA4", "CNAME", "SRV", "HTTPS", "SVCB", "TXT", "NULL",
 	}).Draw(t, "rrkind") {
 	case "A":
 		return &dns.A{Hdr: hdr, A: rdata.A{Addr: GenIPv4Addr().Draw(t, "a")}}
@@ -612,8 +612,8 @@ func genAnswerRR(t *rapid.T, owner string) dns.RR {
 		return &dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: genTarget(t)}}
 	case "TXT":
 		return &dns.TXT{Hdr: hdr, TXT: rdata.TXT{Txt: []string{"v=spf1"}}}
-	default: // UNKNOWN — an unsupported numeric type via RFC3597
-		return &dns.RFC3597{Hdr: hdr, RFC3597: rdata.RFC3597{RRType: 65280, Data: "00"}}
+	default:
+		return &dns.NULL{Hdr: hdr, NULL: rdata.NULL{Null: "v=spf1"}}
 	}
 }
 
@@ -718,12 +718,12 @@ func genOpcode(t *rapid.T) uint8 {
 	}).Draw(t, "opcode")
 }
 
-// genQType draws a qtype: mostly supported, sometimes TXT (unsupported answer
+// genQType draws a qtype: mostly supported, sometimes NULL (unsupported answer
 // type) so the deny-by-default path is exercised on the question side too.
 func genQType(t *rapid.T) uint16 {
 	return rapid.SampledFrom([]uint16{
 		dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeSRV,
-		dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT,
+		dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT, dns.TypeNULL,
 	}).Draw(t, "qtype")
 }
 

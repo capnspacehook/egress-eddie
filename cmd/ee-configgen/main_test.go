@@ -74,8 +74,9 @@ var (
 	// no domain or target entry can fix.
 	deniedIP = netip.MustParseAddr("10.1.2.3")
 
-	// Question types Egress Eddie allows. TXT is not among them and is used
-	// to generate rejections that can't be fixed by allowing a name.
+	// Question types allowedRRs can hold, so every one of them is fixable by
+	// a proposal. PTR is not among them and is used to generate rejections
+	// that no proposal can unblock.
 	questionTypes = []uint16{
 		dns.TypeA,
 		dns.TypeAAAA,
@@ -128,6 +129,8 @@ func testProposedConfig(t *rapid.T) {
 	s.assertCanary(t, proposed)
 	s.assertAllowAllUntouched(t, proposed)
 	s.assertChainedOwnersAreTargets(t, proposed)
+	s.assertRRTypesProposed(t, proposed)
+	assertDefaultRRsKept(t, existing, proposed)
 
 	confBytes := s.encode(t, proposed, newFilters, provenance)
 
@@ -177,6 +180,9 @@ func testProposedConfig(t *rapid.T) {
 		}
 		if !slices.Equal(want.AllowedTargets, got.AllowedTargets) {
 			t.Fatalf("second pass changed filter %q allowedTargets: want %v got %v:\n%s", want.Name, want.AllowedTargets, got.AllowedTargets, replayLogs)
+		}
+		if !slices.Equal(want.AllowedRRs, got.AllowedRRs) {
+			t.Fatalf("second pass changed filter %q allowedRRs: want %v got %v:\n%s", want.Name, want.AllowedRRs, got.AllowedRRs, replayLogs)
 		}
 	}
 }
@@ -291,6 +297,17 @@ func GenFilterOptions(i int, bootstrap bool) *rapid.Generator[egresseddie.Filter
 		if rapid.Bool().Draw(t, "allowTarget") {
 			opts.AllowedTargets = []string{rapid.SampledFrom(seedTargets).Draw(t, "allowedTarget")}
 		}
+		// nil leaves the filter on the default types, so ee-configgen has to
+		// spell those out when it adds one. The lowercase list checks that a
+		// proposal matches an operator's spelling instead of duplicating it,
+		// which checkConfig rejects; the list without CNAME is what drives an
+		// answer-side RR type rejection.
+		opts.AllowedRRs = rapid.SampledFrom([][]string{
+			nil,
+			{"A", "AAAA", "CNAME"},
+			{"a", "aaaa", "cname"},
+			{"A", "AAAA"},
+		}).Draw(t, "allowedRRs")
 
 		return opts
 	})
@@ -318,16 +335,22 @@ func GenExchange(filters []egresseddie.FilterOptions) *rapid.Generator[exchange]
 		if rapid.IntRange(0, 3).Draw(t, "flawed") != 0 {
 			return e
 		}
-		switch rapid.SampledFrom([]string{"questionType", "additionalRecord", "invalidName", "deniedAnswerIP", "malformedRequest"}).Draw(t, "flaw") {
+		switch rapid.SampledFrom([]string{"questionType", "answerTypeMismatch", "additionalRecord", "invalidName", "deniedAnswerIP", "malformedRequest"}).Draw(t, "flaw") {
 		case "questionType":
-			// TXT is not a question type Egress Eddie allows through. A TXT
-			// answer would be rejected for its RR type as well, so the answer
-			// is replaced to keep the question type the only thing wrong.
-			e.qtype, e.name, e.fixable = dns.TypeTXT, base, false
-			e.answers = nil
-			if rapid.Bool().Draw(t, "txtAnswer") {
-				e.answers = []answerRR{{owner: base, rrType: dns.TypeA, ip: answerIPv4s[0]}}
+			// PTR is not a type allowedRRs will accept, so no proposal can
+			// unblock it -- a reverse lookup of an ip6.arpa name is the common
+			// case. The answers are dropped to keep the question type the only
+			// thing wrong.
+			e.qtype, e.name, e.answers, e.fixable = dns.TypePTR, base, nil, false
+		case "answerTypeMismatch":
+			// A record that is neither the question's type nor a CNAME, which
+			// an answer section may not hold whatever allowedRRs says.
+			bad := dns.TypeA
+			if e.qtype == dns.TypeA {
+				bad = dns.TypeMX
 			}
+			e.answers = append(e.answers, answerFor(t, e.name, bad))
+			e.fixable = false
 		case "additionalRecord":
 			e.extra, e.fixable = true, false
 		case "invalidName":
@@ -343,8 +366,17 @@ func GenExchange(filters []egresseddie.FilterOptions) *rapid.Generator[exchange]
 			// rejection against the request rather than the response.
 			e.malformed, e.fixable = true, false
 		case "deniedAnswerIP":
+			// Only an address record carries an IP to deny, and a question of
+			// another type is answered by a target instead. Fall back to an A
+			// question so the flaw always lands.
+			if !slices.ContainsFunc(e.answers, func(a answerRR) bool { return a.rrType == dns.TypeA }) {
+				e.qtype, e.name = dns.TypeA, base
+				e.answers = []answerRR{{owner: base, rrType: dns.TypeA}}
+			}
 			for i := range e.answers {
-				if e.answers[i].ip.IsValid() {
+				// deniedIP is IPv4, so only an A record can carry it; putting
+				// it in an AAAA would be rejected as malformed instead.
+				if e.answers[i].rrType == dns.TypeA {
 					e.answers[i].ip, e.fixable = deniedIP, false
 				}
 			}
@@ -373,46 +405,50 @@ func questionName(t *rapid.T, qtype uint16, base string) string {
 	}
 }
 
-// genAnswers draws the answer section. The first record answers the question
-// itself; anything after it hangs off the previous record's target, the way
-// the address record at the end of a CNAME chain does.
+// genAnswers draws the answer section. An answer section may only hold records
+// of the question's own type and the CNAMEs aliasing its way there (see
+// validateAnswers in filter.go), so a chain is a CNAME off the question name
+// followed by the record that answers it -- the shape a real response has.
 func genAnswers(t *rapid.T, e *exchange) []answerRR {
 	if rapid.IntRange(0, 4).Draw(t, "noAnswers") == 0 {
 		return nil
 	}
 
-	first := answerRR{owner: e.name, rrType: e.qtype}
-	switch e.qtype {
-	case dns.TypeA:
-		first.ip = rapid.SampledFrom(answerIPv4s).Draw(t, "answerIPv4")
-	case dns.TypeAAAA:
-		first.ip = rapid.SampledFrom(answerIPv6s).Draw(t, "answerIPv6")
-	default:
-		first.target = rapid.SampledFrom(trafficTargets).Draw(t, "target")
+	owner := e.name
+	var answers []answerRR
+	if rapid.Bool().Draw(t, "chained") {
+		target := rapid.SampledFrom(trafficTargets).Draw(t, "chainTarget")
+		answers = append(answers, answerRR{owner: owner, rrType: dns.TypeCNAME, target: target})
+		owner = target
 	}
-	answers := []answerRR{first}
-
-	if first.target != "" && rapid.Bool().Draw(t, "chained") {
-		answers = append(answers, answerRR{
-			owner:  first.target,
-			rrType: dns.TypeA,
-			ip:     rapid.SampledFrom(answerIPv4s).Draw(t, "chainedIPv4"),
-		})
-	}
+	answers = append(answers, answerFor(t, owner, e.qtype))
 
 	// An answer whose owner has nothing to do with the question, which a
 	// resolver has no business returning. Egress Eddie rejects the owner name
 	// on its own, and only allowing that name as a domain fixes it: an owner
 	// is never matched against a filter's allowed targets.
 	if rapid.IntRange(0, 3).Draw(t, "unrelatedOwner") == 0 {
-		answers = append(answers, answerRR{
-			owner:  rapid.SampledFrom(trafficDomains).Draw(t, "unrelatedOwnerName"),
-			rrType: dns.TypeA,
-			ip:     rapid.SampledFrom(answerIPv4s).Draw(t, "unrelatedOwnerIPv4"),
-		})
+		unrelated := rapid.SampledFrom(trafficDomains).Draw(t, "unrelatedOwnerName")
+		answers = append(answers, answerFor(t, unrelated, e.qtype))
 	}
 
 	return answers
+}
+
+// answerFor draws a record of rrType owned by owner, filling in whichever of
+// the address or target fields that type carries.
+func answerFor(t *rapid.T, owner string, rrType uint16) answerRR {
+	a := answerRR{owner: owner, rrType: rrType}
+	switch rrType {
+	case dns.TypeA:
+		a.ip = rapid.SampledFrom(answerIPv4s).Draw(t, "answerIPv4")
+	case dns.TypeAAAA:
+		a.ip = rapid.SampledFrom(answerIPv6s).Draw(t, "answerIPv6")
+	default:
+		a.target = rapid.SampledFrom(trafficTargets).Draw(t, "target")
+	}
+
+	return a
 }
 
 // request builds the request as it arrives from the client.
@@ -755,8 +791,12 @@ func (s *scenario) assertCanary(t *rapid.T, proposed *egresseddie.Config) {
 }
 
 // assertAllowAllUntouched checks that every filter that already allowed all
-// domains is left exactly as it was: still allow-all and with no allowlist
-// entries proposed for it, since nothing it saw could ever have been blocked.
+// domains keeps allowing them and gains no name entries, since no name it saw
+// could have been blocked.
+//
+// It may still gain an allowedRRs list: allowing every domain says nothing
+// about which record types may be asked for, so an allow-all filter can be
+// refused on a question's type like any other.
 func (s *scenario) assertAllowAllUntouched(t *rapid.T, proposed *egresseddie.Config) {
 	t.Helper()
 
@@ -808,6 +848,79 @@ func (s *scenario) assertChainedOwnersAreTargets(t *rapid.T, proposed *egressedd
 			}
 		}
 	}
+}
+
+// assertRRTypesProposed checks that every fixable exchange ends up with an RR
+// type list that covers the types it used. Without this a missing type only
+// shows up as a generic "still blocked", which says nothing about which knob
+// was wrong.
+func (s *scenario) assertRRTypesProposed(t *rapid.T, proposed *egresseddie.Config) {
+	t.Helper()
+
+	for _, e := range s.exchanges {
+		if !e.fixable {
+			continue
+		}
+		f := filterByName(proposed, e.filter)
+		if f == nil {
+			t.Fatalf("proposed config has no filter %q", e.filter)
+		}
+		if f.AllowAllDomains && len(f.AllowedRRs) == 0 {
+			continue
+		}
+
+		needed := []uint16{e.qtype}
+		for _, a := range e.answers {
+			needed = append(needed, a.rrType)
+		}
+		for _, rrType := range needed {
+			if !allowsRRType(f, rrType) {
+				t.Fatalf("filter %q: exchange %s %s used RR type %s, which the proposed allowedRRs %v does not allow",
+					e.filter, rrTypeName(e.qtype), e.name, rrTypeName(rrType), f.AllowedRRs)
+			}
+		}
+	}
+}
+
+// assertDefaultRRsKept checks that an allowedRRs list ee-configgen created
+// never drops a type Egress Eddie allows by default. Setting the key replaces
+// the defaults rather than adding to them, so a list built only from what the
+// logs showed would silently take away the types that were already working.
+//
+// A list the operator wrote is left alone: narrowing below the defaults is a
+// choice they are entitled to make, and the logs can't show it was wrong.
+func assertDefaultRRsKept(t *rapid.T, existing, proposed *egresseddie.Config) {
+	t.Helper()
+
+	for i := range proposed.Filters {
+		f := &proposed.Filters[i]
+		if len(f.AllowedRRs) == 0 {
+			continue
+		}
+		if ef := filterByName(existing, f.Name); ef != nil && len(ef.AllowedRRs) != 0 {
+			continue
+		}
+		for _, def := range egresseddie.DefaultAllowedRRs() {
+			if !slices.ContainsFunc(f.AllowedRRs, func(a string) bool { return strings.EqualFold(a, def) }) {
+				t.Fatalf("filter %q: proposed allowedRRs %v drops the default type %s",
+					f.Name, f.AllowedRRs, def)
+			}
+		}
+	}
+}
+
+// allowsRRType reports whether f's effective RR type list covers rrType.
+func allowsRRType(f *egresseddie.FilterOptions, rrType uint16) bool {
+	name := rrTypeName(rrType)
+	for _, sf := range subFilterOpts(f) {
+		for _, allowed := range effectiveRRs(sf) {
+			if strings.EqualFold(allowed, name) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // rrTypeName names an RR type for failure messages.
@@ -876,6 +989,15 @@ func TestPrefixLabelsNotStripped(t *testing.T) {
 		}
 		if !hasDomainCandidate(ff, egresseddie.PrepareDomainName(name)) {
 			t.Fatalf("%s %q: the name that was blocked was not proposed:\n%s", rrTypeName(qtype), name, logs)
+		}
+
+		// A question refused on its RR type as well still has its name
+		// proposed, because both have to be allowed for it to succeed. The
+		// type is recorded alongside it rather than instead of it.
+		if !slices.Contains(egresseddie.DefaultAllowedRRs(), rrTypeName(qtype)) {
+			if _, ok := ff.rrTypes[rrTypeName(qtype)]; !ok {
+				t.Fatalf("%s %q: the RR type that was blocked was not recorded:\n%s", rrTypeName(qtype), name, logs)
+			}
 		}
 	})
 }
@@ -1010,6 +1132,140 @@ func TestAnswerOnlyNamesAreTargets(t *testing.T) {
 	}
 }
 
+// --- allowed RR types --------------------------------------------------------
+
+// TestRRTypesAreProposed covers what ee-configgen makes of a rejection on a
+// question or answer's RR type. Setting allowedRRs replaces the types Egress
+// Eddie allows by default rather than adding to them, so a proposal that only
+// listed what the logs showed would take the defaults away -- the logs only
+// ever show what was blocked, never what already worked.
+func TestRRTypesAreProposed(t *testing.T) {
+	t.Parallel()
+
+	const question = "example.com."
+
+	filterWith := func(domains, rrs []string) []egresseddie.FilterOptions {
+		return []egresseddie.FilterOptions{{
+			Name:       "filter",
+			ListenPort: 5301,
+			SubFilterOptions: egresseddie.SubFilterOptions{
+				AllowedDomains: domains,
+				AllowedRRs:     rrs,
+			},
+		}}
+	}
+	questionRR := func(rrType string) string {
+		return rejectionLogQType(t, msgRequestRejected, question, rrType, nil,
+			[]string{fmt.Sprintf("disallowed RR type %s for question", rrType)})
+	}
+
+	tests := []struct {
+		name        string
+		existing    []egresseddie.FilterOptions
+		logs        []string
+		wantDomains []string
+		wantRRs     []string
+		wantNotes   int
+	}{
+		{
+			name: "the name and the type are proposed together",
+			logs: []string{rejectionLogQType(t, msgRequestRejected, question, "srv", nil, []string{
+				fmt.Sprintf("domain name %q in question is not allowed", question),
+				"disallowed RR type srv for question",
+			})},
+			wantDomains: []string{"example.com"},
+			wantRRs:     []string{"A", "AAAA", "CNAME", "SRV"},
+		},
+		{
+			name:        "an allowed name still needs its type",
+			existing:    filterWith([]string{"example.com"}, nil),
+			logs:        []string{questionRR("srv")},
+			wantDomains: []string{"example.com"},
+			wantRRs:     []string{"A", "AAAA", "CNAME", "SRV"},
+		},
+		{
+			name:        "an existing list is extended, not replaced",
+			existing:    filterWith([]string{"example.com"}, []string{"a", "aaaa"}),
+			logs:        []string{questionRR("srv")},
+			wantDomains: []string{"example.com"},
+			wantRRs:     []string{"a", "aaaa", "SRV"},
+		},
+		{
+			name:        "a type already allowed is not proposed again",
+			existing:    filterWith([]string{"example.com"}, []string{"a", "srv"}),
+			logs:        []string{questionRR("srv")},
+			wantDomains: []string{"example.com"},
+			wantRRs:     []string{"a", "srv"},
+		},
+		{
+			name:        "an answer's type is proposed too",
+			existing:    filterWith([]string{"example.com"}, nil),
+			logs:        []string{rejectionLogQType(t, msgResponseRejected, question, "mx", nil, []string{"disallowed RR type mx for answer"})},
+			wantDomains: []string{"example.com"},
+			wantRRs:     []string{"A", "AAAA", "CNAME", "MX"},
+		},
+		{
+			name: "a type allowedRRs won't accept blocks the name too",
+			logs: []string{rejectionLogQType(t, msgRequestRejected, question, "ptr", nil, []string{
+				fmt.Sprintf("domain name %q in question is not allowed", question),
+				"disallowed RR type ptr for question",
+			})},
+			wantNotes: 1,
+		},
+		{
+			name:        "an off-spec answer type is not a config problem",
+			existing:    filterWith([]string{"example.com"}, nil),
+			logs:        []string{rejectionLogQType(t, msgResponseRejected, question, "a", nil, []string{"answer RR type does not match request type: mx != a"})},
+			wantDomains: []string{"example.com"},
+			wantNotes:   1,
+		},
+		{
+			name: "a rejection about a name alone leaves the types alone",
+			logs: []string{rejectionLogQType(t, msgRequestRejected, question, "a", nil,
+				[]string{fmt.Sprintf("domain name %q in question is not allowed", question)})},
+			wantDomains: []string{"example.com"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			findings, stats, err := parseLogs(strings.NewReader(strings.Join(tt.logs, "\n")))
+			is.NoErr(err)
+			is.Equal(len(tt.logs), stats.rejected) // every line is a rejection ee-configgen understands
+
+			base := &egresseddie.Config{TableName: "egress-eddie", Filters: tt.existing}
+			proposed, _, _, _ := buildConfig(base, findings)
+			f := filterByName(proposed, "filter")
+			is.True(f != nil) // the filter the rejections were logged against is proposed
+
+			is.Equal(tt.wantDomains, nilIfEmpty(f.AllowedDomains))
+			is.Equal(tt.wantRRs, nilIfEmpty(f.AllowedRRs))
+			is.Equal(tt.wantNotes, len(findings["filter"].notes))
+
+			// A proposal Egress Eddie won't load is no proposal at all. This is
+			// what catches an allowedRRs list that names a type twice or in a
+			// spelling checkConfig rejects. Only a proposal built on an existing
+			// config can load: a filter ee-configgen creates is left with an
+			// invalid listenPort on purpose.
+			if len(tt.existing) > 0 {
+				var buf bytes.Buffer
+				is.NoErr(toml.NewEncoder(&buf).Encode(proposed))
+				_, err := egresseddie.ParseConfigBytes(buf.Bytes())
+				is.NoErr(err) // the proposed config loads
+			}
+
+			// Nothing new is left to learn from the same logs.
+			again, _, _, _ := buildConfig(proposed, findings)
+			af := filterByName(again, "filter")
+			is.Equal(f.AllowedDomains, af.AllowedDomains) // second pass is a no-op
+			is.Equal(f.AllowedRRs, af.AllowedRRs)         // second pass is a no-op
+		})
+	}
+}
+
 // nilIfEmpty normalizes an empty allowlist to nil so a table can spell "no
 // entries" one way. Dropping the last name from a list leaves an allocated
 // empty slice behind, which the TOML encoder omits just as it does a nil one.
@@ -1028,13 +1284,21 @@ func nilIfEmpty(names []string) []string {
 func rejectionLog(t *testing.T, msg, question string, answers []map[string]any, reasons []string) string {
 	t.Helper()
 
+	return rejectionLogQType(t, msg, question, "aaaa", answers, reasons)
+}
+
+// rejectionLogQType is rejectionLog with the question's RR type spelled out,
+// for the cases where the type is what the rejection is about.
+func rejectionLogQType(t *testing.T, msg, question, qtype string, answers []map[string]any, reasons []string) string {
+	t.Helper()
+
 	entry := map[string]any{
 		"level":       "info",
 		"msg":         msg,
 		"filter.name": "filter",
 		"conn.src":    "192.168.1.10:34967",
 		"reasons":     reasons,
-		"questions":   []map[string]any{{"name": question, "class": "in", "type": "aaaa"}},
+		"questions":   []map[string]any{{"name": question, "class": "in", "type": qtype}},
 	}
 	if len(answers) > 0 {
 		entry["answers"] = answers

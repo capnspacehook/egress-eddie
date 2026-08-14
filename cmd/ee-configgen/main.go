@@ -5,8 +5,8 @@
 // the "-insecure-permissive" flag so that traffic is logged but not actually
 // dropped. It groups rejected DNS requests and responses by the filter that
 // handled them (using the "filter.name" field that Egress Eddie stamps on
-// every log line) and, for each filter, works out which domain names would
-// need to be allowed for that traffic to succeed.
+// every log line) and, for each filter, works out which domain names and DNS
+// record types would need to be allowed for that traffic to succeed.
 //
 // If an existing config is supplied with -config, the proposal is built on top
 // of it: settings for known filters are preserved, domains already permitted by
@@ -209,9 +209,10 @@ func (c *candidate) isTarget() bool {
 // filterFindings accumulates everything learned about one filter from the logs.
 type filterFindings struct {
 	name       string
-	order      int                   // first-seen order, for stable output
-	candidates map[string]*candidate // keyed by normalized name
-	notes      map[string]*note      // rejections we can't turn into config, keyed by note text
+	order      int                     // first-seen order, for stable output
+	candidates map[string]*candidate   // keyed by normalized name
+	rrTypes    map[string]*rrCandidate // keyed by canonical RR type name
+	notes      map[string]*note        // rejections we can't turn into config, keyed by note text
 }
 
 // note records a rejection that can't be resolved by adding a domain name
@@ -220,6 +221,16 @@ type note struct {
 	text    string
 	count   int
 	sources map[string]int
+	sample  string
+}
+
+// rrCandidate is an RR type a filter would need to allow, and the evidence for
+// it. Types allowedRRs won't accept become notes instead; see addRRType.
+type rrCandidate struct {
+	name    string // canonical, spelled as allowedRRs spells it
+	count   int
+	sources map[string]int
+	parents map[string]struct{} // question domains it was needed under
 	sample  string
 }
 
@@ -317,9 +328,10 @@ func run() error {
 	}
 
 	emptyFilters := filtersMissingDomains(proposed)
+	rrFilters := filtersWithProposedRRs(proposed, proposals)
 
 	var buf bytes.Buffer
-	writeHeader(&buf, *confPath, stats, newFilters, ambiguousFilters, emptyFilters)
+	writeHeader(&buf, *confPath, stats, newFilters, ambiguousFilters, emptyFilters, rrFilters)
 	buf.WriteString(prettifyArrays(body.String(), proposals))
 
 	if *outPath == "-" {
@@ -353,6 +365,20 @@ func filtersMissingDomains(config *egresseddie.Config) []string {
 				names = append(names, f.Name)
 				break
 			}
+		}
+	}
+
+	return names
+}
+
+// filtersWithProposedRRs returns the names of the filters an allowedRRs list
+// was proposed for, in config order so the header is deterministic.
+func filtersWithProposedRRs(config *egresseddie.Config, proposals map[string]*proposal) []string {
+	var names []string
+	for i := range config.Filters {
+		name := config.Filters[i].Name
+		if p := proposals[name]; p != nil && len(p.rrs) > 0 {
+			names = append(names, name)
 		}
 	}
 
@@ -402,6 +428,7 @@ func parseLogs(r io.Reader) (map[string]*filterFindings, logStats, error) {
 				name:       e.Filter,
 				order:      len(findings),
 				candidates: make(map[string]*candidate),
+				rrTypes:    make(map[string]*rrCandidate),
 				notes:      make(map[string]*note),
 			}
 			findings[e.Filter] = ff
@@ -474,14 +501,15 @@ func entryTargets(e *logEntry, reasons []string) map[string]struct{} {
 }
 
 // questionBlockers are the parts of Egress Eddie's rejection reasons that
-// refuse a question on a property of the DNS message -- its RR type, class,
-// opcode, or question count -- rather than on the name it carried. Egress
-// Eddie refuses these in validateRequest before any name is consulted, and its
-// allowedRRTypes list is not configurable, so adding the question's domain to
-// allowedDomains cannot make that traffic succeed. A PTR lookup of an
-// ip6.arpa name is the common case.
+// refuse a question on a property of the DNS message -- its class, opcode, or
+// question count -- rather than on the name it carried. None of the three is
+// configurable, so adding the question's domain to allowedDomains cannot make
+// that traffic succeed.
+//
+// The question's RR type used to belong here too. It is configurable now
+// (allowedRRs), so whether it blocks depends on the type; blocksQuestionDomain
+// decides that separately.
 var questionBlockers = []string{
-	"question type ",
 	"question class ",
 	"question opcode ",
 	"questions present in request, expected 1",
@@ -501,6 +529,16 @@ var questionBlockers = []string{
 // Like classifyReason this inspects only the text before the first double
 // quote, so a domain name containing a blocker's wording cannot trigger it.
 func blocksQuestionDomain(reason string) bool {
+	if rrType, question, ok := rrTypeFromReason(reason); ok {
+		// A type allowedRRs accepts does not block: the name and the type are
+		// usually both missing and get proposed together, so dropping the name
+		// here would leave the exchange unfixable. A type it will not accept
+		// can never be unblocked, so the name is not worth proposing. An
+		// answer's type says nothing about the question's name either way.
+		_, supported := egresseddie.SupportedRR(rrType)
+		return question && !supported
+	}
+
 	prefix := reason
 	if before, _, ok := strings.Cut(reason, "\""); ok {
 		prefix = before
@@ -549,15 +587,69 @@ func (ff *filterFindings) ingestReason(reason, qname, src string, seen map[strin
 	case reasonTarget:
 		// The question domain is the parent the target was resolved under.
 		ff.addCandidate(quoted, roleTarget, qname, reason, src, seen)
+	case reasonQuestionRRType, reasonAnswerRRType:
+		ff.addRRType(reason, qname, src, seen)
 	default:
-		// Not fixable by allowing a domain name (IP/CIDR denial, unsupported
-		// query type, malformed name, oversized message, etc.). Record it so
-		// the operator can decide what to do.
-		ctx := qname
-		if ctx == "" {
-			ctx = "<no question>"
+		// Not fixable by allowing a domain name or an RR type (IP/CIDR denial,
+		// malformed name, oversized message, an answer whose type doesn't match
+		// the question's, an off-topic SOA, etc.). Record it so the operator can
+		// decide what to do.
+		ff.addReasonNote(reason, qname, src, seen)
+	}
+}
+
+// addReasonNote records a reason we can't turn into config verbatim, tagged
+// with the question it was seen under.
+func (ff *filterFindings) addReasonNote(reason, qname, src string, seen map[string]struct{}) {
+	ctx := qname
+	if ctx == "" {
+		ctx = "<no question>"
+	}
+	ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx)), reason, src, seen)
+}
+
+// addRRType records an RR type the filter would need to allow. A type
+// allowedRRs won't accept can't be proposed, so it becomes a note instead --
+// the same one the default branch of ingestReason writes.
+func (ff *filterFindings) addRRType(reason, qname, src string, seen map[string]struct{}) {
+	rrType, _, ok := rrTypeFromReason(reason)
+	if !ok {
+		ff.addReasonNote(reason, qname, src, seen)
+		return
+	}
+	name, supported := egresseddie.SupportedRR(rrType)
+	if !supported {
+		ff.addReasonNote(reason, qname, src, seen)
+		return
+	}
+
+	if ff.rrTypes == nil {
+		ff.rrTypes = make(map[string]*rrCandidate)
+	}
+	c := ff.rrTypes[name]
+	if c == nil {
+		c = &rrCandidate{
+			name:    name,
+			sources: make(map[string]int),
+			parents: make(map[string]struct{}),
+			sample:  reason,
 		}
-		ff.addNote(fmt.Sprintf("%s (for %s)", reason, prepareName(qname, ctx)), reason, src, seen)
+		ff.rrTypes[name] = c
+	}
+	if p, ok := normalizeDomain(qname); ok {
+		c.parents[p] = struct{}{}
+	}
+
+	// dedupe within this entry under a key that can't collide with a domain
+	// candidate's, the way addNote's does
+	key := "rrtype\x00" + name
+	if _, dup := seen[key]; dup {
+		return
+	}
+	seen[key] = struct{}{}
+	c.count++
+	if src != "" {
+		c.sources[src]++
 	}
 }
 
@@ -629,11 +721,23 @@ const (
 	reasonQuestionDomain
 	reasonOwnerDomain
 	reasonTarget
+	reasonQuestionRRType
+	reasonAnswerRRType
 )
 
 // classifyReason maps an Egress Eddie rejection reason to what would fix it.
 // The substrings come from the error strings in filter.go.
 func classifyReason(reason string) reasonKind {
+	// The RR type reasons name a type rather than a domain, so they carry no
+	// quoted name for the prefix match below to key off. Match them first and
+	// exactly; a type name can never look like one of the domain reasons.
+	if _, question, ok := rrTypeFromReason(reason); ok {
+		if question {
+			return reasonQuestionRRType
+		}
+		return reasonAnswerRRType
+	}
+
 	// Egress Eddie always formats the offending domain name with %q, so the
 	// discriminating words ("target", "owner domain name", "domain name") all
 	// appear before the first double quote. Match only that prefix; otherwise a
@@ -659,6 +763,39 @@ func classifyReason(reason string) reasonKind {
 	default:
 		return reasonOther
 	}
+}
+
+// The shape of the RR type rejections Egress Eddie logs; see validateRequest
+// and validateAnswers in filter.go. Unlike every other reason these name a
+// type, not a domain, and the type is not quoted.
+const (
+	rrTypeReasonPrefix   = "disallowed RR type "
+	rrTypeQuestionSuffix = " for question"
+	rrTypeAnswerSuffix   = " for answer"
+)
+
+// rrTypeFromReason returns the RR type named by an RR type rejection, spelled
+// as rrTypeToString renders it, and whether the type was the question's rather
+// than an answer's.
+//
+// The reason is the only place that says which side was refused and which of
+// the entry's types it was: the answer section carries every type the response
+// held, not the one that was rejected, and allowedRRs replaces the defaults
+// rather than adding to them, so a type proposed on a guess widens the policy
+// the operator ends up with.
+func rrTypeFromReason(reason string) (rrType string, question, ok bool) {
+	rest, ok := strings.CutPrefix(reason, rrTypeReasonPrefix)
+	if !ok {
+		return "", false, false
+	}
+	if rrType, ok := strings.CutSuffix(rest, rrTypeQuestionSuffix); ok {
+		return rrType, true, true
+	}
+	if rrType, ok := strings.CutSuffix(rest, rrTypeAnswerSuffix); ok {
+		return rrType, false, true
+	}
+
+	return "", false, false
 }
 
 // firstQuoted returns the text between the first pair of double quotes in s, or
@@ -708,8 +845,12 @@ func prepareName(name, def string) string {
 type proposal struct {
 	domains map[string]struct{}
 	targets map[string]struct{}
-	// parents holds the sorted parent domain(s) each target was resolved
-	// under, for the comment its element gets.
+	// rrs holds the RR types added because the traffic needed them, which is
+	// not every type written to allowedRRs: setting the key replaces the
+	// default set, so the defaults get spelled out alongside them.
+	rrs map[string]struct{}
+	// parents holds the sorted parent domain(s) each target or RR type was
+	// resolved under, for the comment its element gets.
 	parents map[string][]string
 }
 
@@ -745,18 +886,20 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 			domains, targets := ff.resolve(&nf)
 			nf.AllowedDomains = domains
 			nf.AllowedTargets = targets
+			rrs := setRRs(&nf.SubFilterOptions, ff.resolveRRs(&nf))
 			out.Filters = append(out.Filters, nf)
 			byName[ff.name] = len(out.Filters) - 1
 			newFilters = append(newFilters, ff.name)
-			ff.recordProposal(proposals, domains, targets)
+			ff.recordProposal(proposals, domains, targets, rrs)
 			continue
 		}
 
 		f := &out.Filters[idx]
 		domains, targets := ff.resolve(f)
+		neededRRs := ff.resolveRRs(f)
 		sf := proposalSubFilter(f)
 		if sf == nil {
-			if len(domains) > 0 || len(targets) > 0 {
+			if len(domains) > 0 || len(targets) > 0 || len(neededRRs) > 0 {
 				ambiguousFilters = append(ambiguousFilters, ff.name)
 			}
 			continue
@@ -765,7 +908,8 @@ func buildConfig(existing *egresseddie.Config, findings map[string]*filterFindin
 		// an allowed domain subsumes a target entry of the same name, and
 		// checkConfig rejects a subfilter that specifies both
 		sf.AllowedTargets = removeNames(mergeSorted(sf.AllowedTargets, targets), domains)
-		ff.recordProposal(proposals, domains, targets)
+		rrs := setRRs(sf, neededRRs)
+		ff.recordProposal(proposals, domains, targets, rrs)
 	}
 
 	return &out, newFilters, ambiguousFilters, proposals
@@ -803,8 +947,8 @@ func proposalSubFilter(f *egresseddie.FilterOptions) *egresseddie.SubFilterOptio
 
 // recordProposal records the names added to this filter, and the parent
 // domain(s) each added target was resolved under, into props[filter].
-func (ff *filterFindings) recordProposal(props map[string]*proposal, domains, targets []string) {
-	if len(domains) == 0 && len(targets) == 0 {
+func (ff *filterFindings) recordProposal(props map[string]*proposal, domains, targets, rrs []string) {
+	if len(domains) == 0 && len(targets) == 0 && len(rrs) == 0 {
 		return
 	}
 
@@ -813,6 +957,7 @@ func (ff *filterFindings) recordProposal(props map[string]*proposal, domains, ta
 		p = &proposal{
 			domains: make(map[string]struct{}),
 			targets: make(map[string]struct{}),
+			rrs:     make(map[string]struct{}),
 			parents: make(map[string][]string),
 		}
 		props[ff.name] = p
@@ -829,6 +974,16 @@ func (ff *filterFindings) recordProposal(props map[string]*proposal, domains, ta
 		}
 		if parents := sortedKeys(c.parents); len(parents) > 0 {
 			p.parents[t] = parents
+		}
+	}
+	for _, rr := range rrs {
+		p.rrs[rr] = struct{}{}
+		c := ff.rrTypes[rr]
+		if c == nil {
+			continue
+		}
+		if parents := sortedKeys(c.parents); len(parents) > 0 {
+			p.parents[rr] = parents
 		}
 	}
 }
@@ -941,6 +1096,63 @@ func sortedKeys(m map[string]struct{}) []string {
 // mergeSorted returns the union of existing and additions, sorted and
 // de-duplicated. Existing entries are preserved verbatim (they may be
 // wildcards we don't want to rewrite).
+// resolveRRs returns the RR types f would need to allow that none of its
+// subfilters allows today, sorted.
+//
+// Unlike resolve there is no allowAllDomains short-circuit: allowing every
+// domain says nothing about which record types may be asked for, so an
+// allow-all filter can still refuse a question on its type.
+func (ff *filterFindings) resolveRRs(f *egresseddie.FilterOptions) []string {
+	if len(ff.rrTypes) == 0 {
+		return nil
+	}
+
+	var allowed []string
+	for _, sf := range subFilterOpts(f) {
+		allowed = append(allowed, effectiveRRs(sf)...)
+	}
+
+	var needed []string
+	for name := range ff.rrTypes {
+		// Compare case-insensitively: checkConfig rejects an allowedRRs list
+		// that names the same type twice, so proposing "SRV" alongside an
+		// operator's "srv" would make the config fail to load.
+		if slices.ContainsFunc(allowed, func(a string) bool { return strings.EqualFold(a, name) }) {
+			continue
+		}
+		needed = append(needed, name)
+	}
+	sort.Strings(needed)
+
+	return needed
+}
+
+// effectiveRRs returns the RR types sf allows, which is the default set when it
+// names none of its own.
+func effectiveRRs(sf *egresseddie.SubFilterOptions) []string {
+	if len(sf.AllowedRRs) == 0 {
+		return egresseddie.DefaultAllowedRRs()
+	}
+
+	return sf.AllowedRRs
+}
+
+// setRRs adds needed to sf's allowed RR types, spelling out the types Egress
+// Eddie allows by default alongside them when sf names none: allowedRRs
+// replaces the default set rather than extending it, so a list holding only the
+// needed types would take A, AAAA and CNAME away. It returns the types that are
+// new to the traffic, which is what gets flagged as added -- defaults written
+// out for the above reason are not something the logs asked for.
+func setRRs(sf *egresseddie.SubFilterOptions, needed []string) []string {
+	if len(needed) == 0 {
+		return nil
+	}
+
+	sf.AllowedRRs = mergeSorted(effectiveRRs(sf), needed)
+
+	return needed
+}
+
 func mergeSorted(existing, additions []string) []string {
 	if len(additions) == 0 {
 		return existing
@@ -982,7 +1194,7 @@ func removeNames(names, remove []string) []string {
 
 // --- output ------------------------------------------------------------------
 
-func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambiguousFilters, emptyFilters []string) {
+func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambiguousFilters, emptyFilters, rrFilters []string) {
 	fmt.Fprintln(w, "# Proposed Egress Eddie config generated by ee-configgen.")
 	fmt.Fprintf(w, "# Derived from %d rejected log entries across %d filter(s).\n", stats.rejected, stats.filtersSeen)
 	if confPath != "" {
@@ -1007,6 +1219,19 @@ func writeHeader(w io.Writer, confPath string, stats logStats, newFilters, ambig
 		fmt.Fprintln(w, "# the filter that rejected traffic, so nothing was proposed for them. See")
 		fmt.Fprintln(w, "# the summary and add the names to the subfilter that should allow them:")
 		for _, name := range ambiguousFilters {
+			fmt.Fprintf(w, "#   - %q\n", name)
+		}
+	}
+	if len(rrFilters) > 0 {
+		fmt.Fprintln(w, "#")
+		fmt.Fprintln(w, "# The following filters had traffic refused on its DNS record type, so")
+		fmt.Fprintln(w, "# an allowedRRs list was proposed for them. Setting allowedRRs REPLACES")
+		fmt.Fprintln(w, "# the types Egress Eddie allows by default, so those are written out")
+		fmt.Fprintln(w, "# alongside the ones the traffic needed; only the latter are marked as")
+		fmt.Fprintln(w, "# added. Record types that were never refused are not represented -- the")
+		fmt.Fprintln(w, "# logs only show what was blocked -- so check the list against the")
+		fmt.Fprintln(w, "# lookups each filter is expected to make:")
+		for _, name := range rrFilters {
 			fmt.Fprintf(w, "#   - %q\n", name)
 		}
 	}
@@ -1080,6 +1305,8 @@ func prettifyArrays(tomlText string, proposals map[string]*proposal) string {
 				added = p.domains
 			case "allowedTargets":
 				added, comments = p.targets, p.parents
+			case "allowedRRs":
+				added, comments = p.rrs, p.parents
 			}
 		}
 		out = append(out, renderArray(indent, key, elements, added, comments)...)
@@ -1199,6 +1426,16 @@ func writeSummary(w io.Writer, findings map[string]*filterFindings, stats logSta
 				fmt.Fprintf(w, "        sources: %s\n", formatSources(c.sources))
 			}
 		}
+		if len(ff.rrTypes) > 0 {
+			fmt.Fprintf(w, "  RR types to allow (%d):\n", len(ff.rrTypes))
+			for _, c := range sortedRRTypes(ff.rrTypes) {
+				fmt.Fprintf(w, "    %s  (blocked %d time(s))\n", c.name, c.count)
+				if parents := sortedKeys(c.parents); len(parents) > 0 {
+					fmt.Fprintf(w, "        question domain(s): %s\n", strings.Join(parents, ", "))
+				}
+				fmt.Fprintf(w, "        sources: %s\n", formatSources(c.sources))
+			}
+		}
 		if len(ff.notes) > 0 {
 			fmt.Fprintf(w, "  needs manual attention (%d):\n", len(ff.notes))
 			for _, n := range sortedNotes(ff.notes) {
@@ -1236,6 +1473,22 @@ func formatSources(sources map[string]int) string {
 
 func sortCandidates(cs []*candidate) {
 	sort.Slice(cs, func(i, j int) bool { return cs[i].name < cs[j].name })
+}
+
+// sortedRRTypes orders RR type candidates the way sortedNotes orders notes:
+// most often blocked first, then by name.
+func sortedRRTypes(m map[string]*rrCandidate) []*rrCandidate {
+	out := make([]*rrCandidate, 0, len(m))
+	for _, c := range m {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].count != out[j].count {
+			return out[i].count > out[j].count
+		}
+		return out[i].name < out[j].name
+	})
+	return out
 }
 
 func sortedNotes(m map[string]*note) []*note {

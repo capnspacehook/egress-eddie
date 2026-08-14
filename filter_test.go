@@ -191,7 +191,7 @@ func testAnswerHandling(t *rapid.T) {
 	f := filters[0]
 
 	var req *dns.Msg
-	qType := rapid.SampledFrom(PossibleRRTypes).Draw(t, "qType")
+	qType := rapid.SampledFrom(possibleRRTypes).Draw(t, "qType")
 	if rapid.IntRange(0, 9).Draw(t, "reqMatches") != 0 {
 		sf := rapid.SampledFrom(subOpts).Filter(func(sfo SubFilterOptions) bool {
 			return !sfo.AllowAllDomains
@@ -203,9 +203,7 @@ func testAnswerHandling(t *rapid.T) {
 	}
 
 	reqInfo, combinedReqRes, err := f.validateRequest(req)
-	// ignore errors about domain names not being allowed
-	// TODO: return concrete error type here to check
-	if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
+	if err != nil && !expectedAnswerErr(err) {
 		t.Fatalf("validating request: %v", err)
 	}
 
@@ -216,7 +214,7 @@ func testAnswerHandling(t *rapid.T) {
 
 	t.Log("validating response with all subfilters")
 	combinedIPs, _, err := f.validateResponse(reqInfo, resp, combinedReqRes, false)
-	if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
+	if err != nil && !expectedAnswerErr(err) {
 		t.Fatalf("validating response: %v", err)
 	}
 
@@ -260,13 +258,12 @@ func testAnswerHandling(t *rapid.T) {
 		f.subFilters[0] = subFilters[i]
 
 		reqInfo, reqRes, err := f.validateRequest(req)
-		// ignore errors about domain names not being allowed
-		if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
+		if err != nil && !expectedAnswerErr(err) {
 			t.Fatalf("validating request: %v", err)
 		}
 		t.Logf("validating response with subfilter %d", i)
 		ips, _, err := f.validateResponse(reqInfo, resp, reqRes, false)
-		if err != nil && !strings.Contains(err.Error(), "domain name ") && !strings.Contains(err.Error(), "disallowed RR type ") {
+		if err != nil && !expectedAnswerErr(err) {
 			t.Fatalf("validating response: %v", err)
 		}
 
@@ -293,6 +290,24 @@ func testAnswerHandling(t *rapid.T) {
 			}
 		}
 	}
+}
+
+// expectedAnswerErr reports whether err is an expected error that
+// is the result of a domain name, RR type or SOA owner the config
+// rejects; anything else is unexpected and should fail the test.
+// TODO: return concrete error types so this can check for them instead
+func expectedAnswerErr(err error) bool {
+	for _, expected := range []string{
+		"domain name ",
+		"disallowed RR type ",
+		"SOA owner name ",
+	} {
+		if strings.Contains(err.Error(), expected) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func drawAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []SubFilterOptions, target bool) string {
@@ -324,7 +339,7 @@ func drawAllowedRRs(t *rapid.T) []string {
 	numAllowedRRs := rapid.IntRange(1, 3).Draw(t, "numAllowedRRs")
 	allowedRRTypes := make([]uint16, numAllowedRRs)
 	for i := range numAllowedRRs {
-		allowedRRTypes[i] = rapid.SampledFrom(PossibleRRTypes).Filter(func(r uint16) bool {
+		allowedRRTypes[i] = rapid.SampledFrom(possibleRRTypes).Filter(func(r uint16) bool {
 			return !slices.Contains(allowedRRTypes, r)
 		}).Draw(t, "rrType")
 	}
