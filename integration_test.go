@@ -337,8 +337,7 @@ func initBinaryFilters(t *testing.T, configStr, ruleset string) {
 			err := eddieCmd.Wait()
 			done <- struct{}{}
 			if err != nil {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) {
+				if _, ok := errors.AsType[*exec.ExitError](err); ok {
 					t.Errorf("egress eddie exited with error: %v", err)
 				}
 			}
@@ -478,8 +477,7 @@ func lookupIPs(t *testing.T, host string) (ips4 []netip.Addr, ips6 []netip.Addr,
 }
 
 func reqFailed(err error) bool {
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return true
 	}
 

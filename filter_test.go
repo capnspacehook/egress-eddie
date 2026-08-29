@@ -161,17 +161,15 @@ func testAnswerHandling(t *rapid.T) {
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
-			Name:       "test",
-			ListenPort: 53, // unused but set to satisfy checkConfig
-			Options: Options{
-				MinTTL:           new(30 * time.Second),
-				MaxTTL:           new(24 * time.Hour),
-				DisallowedAction: "refusedRcode",
-				// allow all IP addresses in answers
-				AllowedAnswerCIDRs: []netip.Prefix{
-					netip.MustParsePrefix("0.0.0.0/0"),
-					netip.MustParsePrefix("::/0"),
-				},
+			Name:             "test",
+			ListenPort:       53, // unused but set to satisfy checkConfig
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			// allow all IP addresses in answers
+			AllowedAnswerCIDRs: []netip.Prefix{
+				netip.MustParsePrefix("0.0.0.0/0"),
+				netip.MustParsePrefix("::/0"),
 			},
 			SubFilters: subOpts,
 		}},
@@ -532,7 +530,7 @@ func TestPermissiveMode(t *testing.T) {
 				req := dns.NewMsg(disallowedDomain, dns.TypeTXT)
 				req.Extra = []dns.RR{&dns.TXT{
 					Hdr: dns.Header{Name: dnsutil.Fqdn(disallowedDomain), Class: dns.ClassINET, TTL: 300},
-					TXT: rdata.TXT{Txt: []string{"v=spf1"}},
+					Txt: []string{"v=spf1"},
 				}}
 				return req
 			},
@@ -641,17 +639,13 @@ func newFilter(t *testing.T, permissive bool) (*Filter, *MockEnforcer, *MockSend
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
-			Name:       "permissive",
-			ListenPort: 53, // unused but set to satisfy checkConfig
-			Options: Options{
-				MinTTL:           new(30 * time.Second),
-				MaxTTL:           new(24 * time.Hour),
-				DisallowedAction: "refusedRcode",
-			},
-			SubFilterOptions: SubFilterOptions{
-				AllowedDomains: []string{allowedDomain},
-				AllowedTargets: []string{allowedTarget},
-			},
+			Name:             "permissive",
+			ListenPort:       53, // unused but set to satisfy checkConfig
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{allowedDomain},
+			AllowedTargets:   []string{allowedTarget},
 		}},
 		sender:          sender,
 		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
@@ -706,7 +700,7 @@ func reply(name string, qtype uint16, answers ...dns.RR) *dns.Msg {
 
 func answerRR(name string) dns.RR {
 	return &dns.A{
-		Hdr: dns.Header{Name: dnsutil.Fqdn(name), Class: dns.ClassINET, TTL: 300},
-		A:   rdata.A{Addr: answerIP},
+		Hdr:  dns.Header{Name: dnsutil.Fqdn(name), Class: dns.ClassINET, TTL: 300},
+		Addr: answerIP,
 	}
 }

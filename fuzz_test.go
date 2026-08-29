@@ -86,17 +86,13 @@ func FuzzHandler(f *testing.F) {
 	config := &Config{
 		TableName: "egress-eddie",
 		Filters: []FilterOptions{{
-			Name:       "fuzz",
-			ListenPort: 53,
-			Options: Options{
-				MinTTL:           new(30 * time.Second),
-				MaxTTL:           new(24 * time.Hour),
-				DisallowedAction: "refusedRcode",
-			},
-			SubFilterOptions: SubFilterOptions{
-				AllowedDomains: []string{allowedDomain, "bar", "baz.barf", "*.domain.org", "num[2-7].bers.lab"},
-				AllowedTargets: []string{allowedTarget},
-			},
+			Name:             "fuzz",
+			ListenPort:       53,
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{allowedDomain, "bar", "baz.barf", "*.domain.org", "num[2-7].bers.lab"},
+			AllowedTargets:   []string{allowedTarget},
 		}},
 		sender:          sender,
 		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },

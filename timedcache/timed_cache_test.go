@@ -155,8 +155,7 @@ func testTimedCacheState(t *rapid.T) {
 			},
 			"": func(t *rapid.T) {
 				// advance time and wait for expired entries to be removed
-				time.Sleep(time.Second)
-				synctest.Wait()
+				synctest.Sleep(time.Second)
 
 				now := time.Now()
 				for key, s := range state {

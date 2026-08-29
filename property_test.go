@@ -71,7 +71,7 @@ func init() {
 	}
 
 	bogusResp.Response = true
-	bogusResp.Answer = []dns.RR{&dns.TXT{Hdr: *bogusResp.Question[0].Header(), TXT: rdata.TXT{Txt: []string{"v=spf1"}}}}
+	bogusResp.Answer = []dns.RR{&dns.TXT{Hdr: *bogusResp.Question[0].Header(), Txt: []string{"v=spf1"}}}
 }
 
 func TestFilterProperties(t *testing.T) {
@@ -114,19 +114,15 @@ func testFilterState(t *rapid.T) {
 			Name: "prop",
 			// listenPort must be non-zero to pass checkConfig; the servers are
 			// never started so nothing is bound.
-			ListenPort: 53,
-			Options: Options{
-				MinTTL:                new(time.Duration(minTTL) * time.Second),
-				MaxTTL:                new(time.Duration(maxTTL) * time.Second),
-				DisallowedAction:      actionString(action),
-				AllowedAnswerCIDRs:    allowedCIDRs,
-				DisallowedAnswerCIDRs: disallowedCIDRs,
-			},
-			SubFilterOptions: SubFilterOptions{
-				AllowedDomains: []string{allowedDomain, allowedServiceDomain},
-				AllowedTargets: []string{allowedTarget, allowedServiceTarget},
-				AllowedRRs:     allowedRRs,
-			},
+			ListenPort:            53,
+			MinTTL:                new(time.Duration(minTTL) * time.Second),
+			MaxTTL:                new(time.Duration(maxTTL) * time.Second),
+			DisallowedAction:      actionString(action),
+			AllowedAnswerCIDRs:    allowedCIDRs,
+			DisallowedAnswerCIDRs: disallowedCIDRs,
+			AllowedDomains:        []string{allowedDomain, allowedServiceDomain},
+			AllowedTargets:        []string{allowedTarget, allowedServiceTarget},
+			AllowedRRs:            allowedRRs,
 		}},
 		sender:          sender,
 		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
@@ -545,15 +541,13 @@ func genSOA(t *rapid.T, qname string) dns.RR {
 			Class: genClass(t),
 			TTL:   uint32(rapid.IntRange(0, 200000).Draw(t, "soaTTL")),
 		},
-		SOA: rdata.SOA{
-			Ns:      dnsutil.Fqdn(disallowedDomain),
-			Mbox:    dnsutil.Fqdn(disallowedDomain),
-			Serial:  rapid.Uint32Range(1, 1<<20).Draw(t, "soaSerial"),
-			Refresh: rapid.Uint32Range(1, 1<<20).Draw(t, "soaRefresh"),
-			Retry:   rapid.Uint32Range(1, 1<<20).Draw(t, "soaRetry"),
-			Expire:  rapid.Uint32Range(1, 1<<20).Draw(t, "soaExpire"),
-			Minttl:  uint32(rapid.IntRange(0, 200000).Draw(t, "soaMinTTL")),
-		},
+		Ns:      dnsutil.Fqdn(disallowedDomain),
+		Mbox:    dnsutil.Fqdn(disallowedDomain),
+		Serial:  rapid.Uint32Range(1, 1<<20).Draw(t, "soaSerial"),
+		Refresh: rapid.Uint32Range(1, 1<<20).Draw(t, "soaRefresh"),
+		Retry:   rapid.Uint32Range(1, 1<<20).Draw(t, "soaRetry"),
+		Expire:  rapid.Uint32Range(1, 1<<20).Draw(t, "soaExpire"),
+		Minttl:  uint32(rapid.IntRange(0, 200000).Draw(t, "soaMinTTL")),
 	}
 }
 
@@ -570,11 +564,11 @@ func genNoiseRRs(t *rapid.T, label string) []dns.RR {
 		hdr := dns.Header{Name: dnsutil.Fqdn(disallowedDomain), Class: dns.ClassINET, TTL: 60}
 		switch rapid.IntRange(0, 2).Draw(t, label+"Kind") {
 		case 0:
-			rrs = append(rrs, &dns.A{Hdr: hdr, A: rdata.A{Addr: GenIPv4Addr().Draw(t, label+"A")}})
+			rrs = append(rrs, &dns.A{Hdr: hdr, Addr: GenIPv4Addr().Draw(t, label+"A")})
 		case 1:
-			rrs = append(rrs, &dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: GenIPv6Addr().Draw(t, label+"AAAA")}})
+			rrs = append(rrs, &dns.AAAA{Hdr: hdr, Addr: GenIPv6Addr().Draw(t, label+"AAAA")})
 		default:
-			rrs = append(rrs, &dns.CNAME{Hdr: hdr, CNAME: rdata.CNAME{Target: dnsutil.Fqdn(disallowedDomain)}})
+			rrs = append(rrs, &dns.CNAME{Hdr: hdr, Target: dnsutil.Fqdn(disallowedDomain)})
 		}
 	}
 	return rrs
@@ -595,25 +589,25 @@ func genAnswerRR(t *rapid.T, owner string) dns.RR {
 		"A", "AAAA", "A6", "AAAA4", "CNAME", "SRV", "HTTPS", "SVCB", "TXT", "NULL",
 	}).Draw(t, "rrkind") {
 	case "A":
-		return &dns.A{Hdr: hdr, A: rdata.A{Addr: GenIPv4Addr().Draw(t, "a")}}
+		return &dns.A{Hdr: hdr, Addr: GenIPv4Addr().Draw(t, "a")}
 	case "AAAA":
-		return &dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: genAAAA(t)}}
+		return &dns.AAAA{Hdr: hdr, Addr: genAAAA(t)}
 	case "A6":
-		return &dns.A{Hdr: hdr, A: rdata.A{Addr: GenIPv6Addr().Draw(t, "a6")}}
+		return &dns.A{Hdr: hdr, Addr: GenIPv6Addr().Draw(t, "a6")}
 	case "AAAA4":
-		return &dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: GenIPv4Addr().Draw(t, "aaaa4")}}
+		return &dns.AAAA{Hdr: hdr, Addr: GenIPv4Addr().Draw(t, "aaaa4")}
 	case "CNAME":
-		return &dns.CNAME{Hdr: hdr, CNAME: rdata.CNAME{Target: genTarget(t)}}
+		return &dns.CNAME{Hdr: hdr, Target: genTarget(t)}
 	case "SRV":
-		return &dns.SRV{Hdr: hdr, SRV: rdata.SRV{Priority: 1, Weight: 1, Port: 443, Target: genTarget(t)}}
+		return &dns.SRV{Hdr: hdr, Priority: 1, Weight: 1, Port: 443, Target: genTarget(t)}
 	case "HTTPS":
 		return &dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: genTarget(t)}}}
 	case "SVCB":
-		return &dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: genTarget(t)}}
+		return &dns.SVCB{Hdr: hdr, Target: genTarget(t)}
 	case "TXT":
-		return &dns.TXT{Hdr: hdr, TXT: rdata.TXT{Txt: []string{"v=spf1"}}}
+		return &dns.TXT{Hdr: hdr, Txt: []string{"v=spf1"}}
 	default:
-		return &dns.NULL{Hdr: hdr, NULL: rdata.NULL{Null: "v=spf1"}}
+		return &dns.NULL{Hdr: hdr, Null: "v=spf1"}
 	}
 }
 

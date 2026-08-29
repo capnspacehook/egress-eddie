@@ -270,14 +270,10 @@ func GenFilterOptions(i int, bootstrap bool) *rapid.Generator[egresseddie.Filter
 		opts := egresseddie.FilterOptions{
 			Name:       fmt.Sprintf("filter-%d", i),
 			ListenPort: uint16(5300 + i),
-			Options: egresseddie.Options{
-				// The action only decides what a blocked client is told, which
-				// the replay reads as "not allowed" either way.
-				DisallowedAction: rapid.SampledFrom([]string{"drop", "refusedRcode", "nxdomainRcode"}).Draw(t, "action"),
-			},
-			SubFilterOptions: egresseddie.SubFilterOptions{
-				AllowedDomains: []string{"unqueried.test"},
-			},
+			// The action only decides what a blocked client is told, which
+			// the replay reads as "not allowed" either way.
+			DisallowedAction: rapid.SampledFrom([]string{"drop", "refusedRcode", "nxdomainRcode"}).Draw(t, "action"),
+			AllowedDomains:   []string{"unqueried.test"},
 		}
 		if bootstrap {
 			return opts
@@ -460,7 +456,7 @@ func (e *exchange) request() *dns.Msg {
 	if e.extra {
 		req.Extra = []dns.RR{&dns.TXT{
 			Hdr: dns.Header{Name: dnsutil.Fqdn(e.name), Class: dns.ClassINET, TTL: answerTTL},
-			TXT: rdata.TXT{Txt: []string{"v=spf1"}},
+			Txt: []string{"v=spf1"},
 		}}
 	}
 
@@ -485,19 +481,19 @@ func (a answerRR) rr() dns.RR {
 
 	switch a.rrType {
 	case dns.TypeA:
-		return &dns.A{Hdr: hdr, A: rdata.A{Addr: a.ip}}
+		return &dns.A{Hdr: hdr, Addr: a.ip}
 	case dns.TypeAAAA:
-		return &dns.AAAA{Hdr: hdr, AAAA: rdata.AAAA{Addr: a.ip}}
+		return &dns.AAAA{Hdr: hdr, Addr: a.ip}
 	case dns.TypeCNAME:
-		return &dns.CNAME{Hdr: hdr, CNAME: rdata.CNAME{Target: target}}
+		return &dns.CNAME{Hdr: hdr, Target: target}
 	case dns.TypeSRV:
-		return &dns.SRV{Hdr: hdr, SRV: rdata.SRV{Priority: 1, Weight: 1, Port: 443, Target: target}}
+		return &dns.SRV{Hdr: hdr, Priority: 1, Weight: 1, Port: 443, Target: target}
 	case dns.TypeHTTPS:
 		return &dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: target}}}
 	case dns.TypeSVCB:
-		return &dns.SVCB{Hdr: hdr, SVCB: rdata.SVCB{Target: target}}
+		return &dns.SVCB{Hdr: hdr, Target: target}
 	case dns.TypeMX:
-		return &dns.MX{Hdr: hdr, MX: rdata.MX{Preference: 10, Mx: target}}
+		return &dns.MX{Hdr: hdr, Preference: 10, Mx: target}
 	default:
 		panic(fmt.Sprintf("no answer builder for RR type %d", a.rrType))
 	}
@@ -952,16 +948,12 @@ func TestPrefixLabelsNotStripped(t *testing.T) {
 
 		s := &scenario{
 			filters: []egresseddie.FilterOptions{{
-				Name:       "filter-0",
-				ListenPort: 5301,
-				Options: egresseddie.Options{
-					DisallowedAction: "drop",
-				},
+				Name:             "filter-0",
+				ListenPort:       5301,
+				DisallowedAction: "drop",
 				// A bootstrap allowlist nothing queries, so name is blocked and
 				// has to be learned from the logs.
-				SubFilterOptions: egresseddie.SubFilterOptions{
-					AllowedDomains: []string{"unqueried.test"},
-				},
+				AllowedDomains: []string{"unqueried.test"},
 			}},
 			exchanges: []exchange{{
 				filter: "filter-0",
@@ -1058,12 +1050,10 @@ func TestAnswerOnlyNamesAreTargets(t *testing.T) {
 		{
 			name: "a direct query moves it to allowed domains",
 			existing: []egresseddie.FilterOptions{{
-				Name:       "filter",
-				ListenPort: 5301,
-				SubFilterOptions: egresseddie.SubFilterOptions{
-					AllowedDomains: []string{"example.com"},
-					AllowedTargets: []string{"target.domain.net"},
-				},
+				Name:           "filter",
+				ListenPort:     5301,
+				AllowedDomains: []string{"example.com"},
+				AllowedTargets: []string{"target.domain.net"},
 			}},
 			logs:        []string{reportedResponseRejected, directlyQueried},
 			wantDomains: []string{"example.com", "target.domain.net"},
@@ -1146,12 +1136,10 @@ func TestRRTypesAreProposed(t *testing.T) {
 
 	filterWith := func(domains, rrs []string) []egresseddie.FilterOptions {
 		return []egresseddie.FilterOptions{{
-			Name:       "filter",
-			ListenPort: 5301,
-			SubFilterOptions: egresseddie.SubFilterOptions{
-				AllowedDomains: domains,
-				AllowedRRs:     rrs,
-			},
+			Name:           "filter",
+			ListenPort:     5301,
+			AllowedDomains: domains,
+			AllowedRRs:     rrs,
 		}}
 	}
 	questionRR := func(rrType string) string {
@@ -1338,8 +1326,8 @@ func TestAllowAllDomains(t *testing.T) {
 	// A normal filter would propose both candidates, or the allow-all checks
 	// below prove nothing.
 	normal := &egresseddie.FilterOptions{
-		Name:             "filter-0",
-		SubFilterOptions: egresseddie.SubFilterOptions{AllowedDomains: []string{"unqueried.test"}},
+		Name:           "filter-0",
+		AllowedDomains: []string{"unqueried.test"},
 	}
 	if d, tg := newFindings().resolve(normal); len(d) == 0 || len(tg) == 0 {
 		t.Fatalf("setup: a normal filter proposed domains %v, targets %v, want both non-empty", d, tg)
@@ -1347,8 +1335,8 @@ func TestAllowAllDomains(t *testing.T) {
 
 	// resolve must short-circuit on an allow-all filter.
 	allowAll := &egresseddie.FilterOptions{
-		Name:             "filter-0",
-		SubFilterOptions: egresseddie.SubFilterOptions{AllowAllDomains: true},
+		Name:            "filter-0",
+		AllowAllDomains: true,
 	}
 	if d, tg := newFindings().resolve(allowAll); d != nil || tg != nil {
 		t.Fatalf("allow-all filter: resolve proposed domains %v, targets %v, want none", d, tg)
@@ -1358,9 +1346,9 @@ func TestAllowAllDomains(t *testing.T) {
 	existing := &egresseddie.Config{
 		TableName: "egress-eddie",
 		Filters: []egresseddie.FilterOptions{{
-			Name:             "filter-0",
-			ListenPort:       5301,
-			SubFilterOptions: egresseddie.SubFilterOptions{AllowAllDomains: true},
+			Name:            "filter-0",
+			ListenPort:      5301,
+			AllowAllDomains: true,
 		}},
 	}
 	proposed, newFilters, _, _ := buildConfig(existing, map[string]*filterFindings{"filter-0": newFindings()})
