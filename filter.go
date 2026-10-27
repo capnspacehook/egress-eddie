@@ -825,10 +825,18 @@ func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUps
 }
 
 func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes matchResult) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
+	if assert.Enabled && !f.permissiveMode && !reqRes.any() {
+		panic("request was rejected but response was validated in enforcing mode")
+	}
+
 	errGate := f.newErrorGate()
 	ipsToAllow = make(map[netip.Addr]matchInfo)
 	targetsToAllow = make(map[string]matchInfo)
 
+	// in permissive mode responses are usually rejected due to their
+	// requests being rejected first, logging both would be noise; only
+	// log responses that no subfilter would allow on its own
+	reqAllowed := !f.permissiveMode || reqRes.any()
 	for _, a := range resp.Answer {
 		h := a.Header()
 		if h == nil {
@@ -851,10 +859,7 @@ func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes mat
 		}
 
 		ansRes := f.rrTypeAllowed(ansRRType, reqRes)
-		// in permissive mode, don't report an RR type rejection if
-		// the request wasn't allowed and a subfilter allows the
-		// RR type
-		if !ansRes.any() && (!f.permissiveMode || reqRes.any() || !f.rrTypeAllowed(ansRRType, matchAllSubfilters).any()) {
+		if !ansRes.any() && (reqAllowed || !f.rrTypeAllowed(ansRRType, matchAllSubfilters).any()) {
 			if errGate.stop(fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(ansRRType))) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
@@ -873,10 +878,7 @@ func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes mat
 			ownerRes = ownerRes.or(mi.res & ansRes)
 			f.logger.Debug("using match result for allowed target", zap.String("name", h.Name), zap.Uint64("matchRes", uint64(ownerRes)))
 		}
-		// in permissive mode, don't report a name rejection if
-		// the request wasn't allowed and a subfilter allows the
-		// name
-		if !ownerRes.any() && err == nil && (!f.permissiveMode || reqRes.any() || !f.nameAllowedByAny(ownerName)) {
+		if !ownerRes.any() && err == nil && (reqAllowed || !f.nameAllowedByAny(ownerName)) {
 			if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
@@ -970,10 +972,7 @@ func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes mat
 				return ipsToAllow, targetsToAllow, errGate
 			}
 		}
-		// in permissive mode, don't report a target rejection if
-		// the request wasn't allowed and a subfilter allows the
-		// target
-		if !targetRes.any() && err == nil && (!f.permissiveMode || reqRes.any() || !f.nameAllowedByAny(target)) {
+		if !targetRes.any() && err == nil && (reqAllowed || !f.nameAllowedByAny(target)) {
 			if errGate.stop(fmt.Errorf("target domain name %q in answer is not allowed", target)) {
 				return ipsToAllow, targetsToAllow, errGate
 			}
