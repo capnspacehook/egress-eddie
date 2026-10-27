@@ -2,7 +2,6 @@ package egresseddie
 
 import (
 	"bytes"
-	"errors"
 	"flag"
 	"net/netip"
 	"os"
@@ -147,11 +146,6 @@ func FuzzHandler(f *testing.F) {
 
 		sentResp, err := w.Response()
 		if err != nil {
-			// TODO: make all errors here fatal after more upstream
-			// miekg/dns roundtrip bugs are fixed
-			if filter.permissiveMode && errors.Is(err, ErrRoundTrip) {
-				t.SkipNow()
-			}
 			t.Fatal(err)
 		}
 
