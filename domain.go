@@ -3,7 +3,8 @@ package egresseddie
 import (
 	"errors"
 	"fmt"
-	"strings"
+
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 // ValidDomainName strictly checks a domain name and returns an error if
@@ -85,5 +86,5 @@ func PrepareDomainName(domain string) string {
 	if domain[len(domain)-1] == '.' {
 		domain = domain[:len(domain)-1]
 	}
-	return strings.ToLower(domain)
+	return utils.AsciiLower(domain)
 }

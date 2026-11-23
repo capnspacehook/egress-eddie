@@ -12,6 +12,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/dnsutil"
 	"pgregory.net/rapid"
+
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 // outcome is the observable result of a single request/response exchange, as
@@ -90,7 +92,7 @@ func (m *model) clamp(ttl uint32) uint32 {
 // norm lowercases a name and trims a single trailing dot so names can be
 // compared case-insensitively, independent of the filter's PrepareDomainName.
 func norm(name string) string {
-	return strings.ToLower(strings.TrimSuffix(name, "."))
+	return utils.AsciiLower(strings.TrimSuffix(name, "."))
 }
 
 func inAllowedDomains(name string) bool {

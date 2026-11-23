@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"net/url"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -22,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/capnspacehook/egress-eddie/types"
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 const (
@@ -94,7 +94,7 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (*dn
 	// clear the ID and lowercase the qname so semantically equivalent
 	// requests are grouped together
 	ri.ID = 0
-	ri.Name = strings.ToLower(req.Question[0].Header().Name)
+	ri.Name = utils.AsciiLower(req.Question[0].Header().Name)
 
 	resp, err, shared := s.sf.Do(ri, func() (*dns.Msg, error) {
 		return s.sender.SendRequest(ctx, req)
