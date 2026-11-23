@@ -109,10 +109,10 @@ type dnsQuestion struct {
 }
 
 func (q dnsQuestion) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	h := q.RR.Header()
-	if h == nil {
+	if q.RR == nil || q.RR.Header() == nil {
 		return errors.New("header is nil")
 	}
+	h := q.RR.Header()
 
 	enc.AddString("name", h.Name)
 	enc.AddString("class", classToString(h.Class))
@@ -139,10 +139,10 @@ type dnsRecord struct {
 }
 
 func (r dnsRecord) MarshalLogObject(enc zapcore.ObjectEncoder) error {
-	h := r.RR.Header()
-	if h == nil {
+	if r.RR == nil || r.RR.Header() == nil {
 		return errors.New("header is nil")
 	}
+	h := r.RR.Header()
 	enc.AddString("owner_name", h.Name)
 
 	switch rr := r.RR.(type) {

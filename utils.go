@@ -66,7 +66,10 @@ func createResponse(req *dns.Msg, rcode uint16) *dns.Msg {
 		resp.Question = resp.Question[:1]
 	}
 	resp.RecursionAvailable = true
+	resp.RecursionDesired = req.RecursionDesired
 	resp.Rcode = rcode
+
+	stripResponse(resp)
 
 	return resp
 }

@@ -1134,7 +1134,11 @@ func (f *Filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
 }
 
 func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) error {
-	f.stripResponse(reqInfo, resp)
+	f.deepStripResponse(reqInfo, resp)
+
+	// always set recursion available; the upstream should be a
+	// recursive resolver
+	resp.RecursionAvailable = true
 
 	// pack the response so we can check early if is't malformed in a
 	// non-obvious way
@@ -1160,7 +1164,7 @@ func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, 
 	return nil
 }
 
-func (f *Filter) stripResponse(ri types.RequestInfo, resp *dns.Msg) {
+func stripResponse(resp *dns.Msg) {
 	// strip additional records, they aren't required and could be used
 	// as a covert channel
 	resp.Extra = resp.Extra[:0]
@@ -1169,16 +1173,16 @@ func (f *Filter) stripResponse(ri types.RequestInfo, resp *dns.Msg) {
 	resp.CompactAnswers = false
 	resp.Delegation = false
 
-	// always set recursion available; the upstream should be a
-	// recursive resolver
-	resp.RecursionAvailable = true
-
 	// we are a forwarding resolver so this should never be set
 	resp.Authoritative = false
 	// clear these flags we clear on requests as well to match
 	resp.Zero = false
 	resp.AuthenticatedData = false
 	resp.CheckingDisabled = false
+}
+
+func (f *Filter) deepStripResponse(ri types.RequestInfo, resp *dns.Msg) {
+	stripResponse(resp)
 
 	if resp.Rcode == dns.RcodeSuccess {
 		// if the response is successful no authority records are
