@@ -21,6 +21,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"github.com/google/nftables"
 	"go.uber.org/zap"
+
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 // enable to expand the fuzzing seed corpus
@@ -197,7 +199,7 @@ func (m *MockSender) SendRequest(_ context.Context, req *dns.Msg) (*dns.Msg, err
 	if m.err != nil {
 		return nil, m.err
 	}
-	resp := m.resp
+	resp := utils.DeepCloneMsg(m.resp)
 
 	resp.ID = req.ID + 1
 	if m.matchID {

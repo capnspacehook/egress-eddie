@@ -13,6 +13,8 @@ import (
 	"codeberg.org/miekg/dns"
 	"go.uber.org/zap"
 	"pgregory.net/rapid"
+
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 var (
@@ -117,19 +119,19 @@ func FuzzHandler(f *testing.F) {
 			t.SkipNow()
 		}
 
-		resp := &dns.Msg{Data: bytes.Clone(respBytes)}
-		resp.Options = dns.MsgOptionUnpack
-		if err := resp.Unpack(); err != nil {
+		upstreamResp := &dns.Msg{Data: bytes.Clone(respBytes)}
+		upstreamResp.Options = dns.MsgOptionUnpack
+		if err := upstreamResp.Unpack(); err != nil {
 			t.SkipNow()
 		}
-		respIPs := respIPSnapshot(resp)
+		upstreamRespIPs := respIPSnapshot(upstreamResp)
 
 		upstream := "tcp"
 		if udpUpstream {
 			upstream = "udp"
 		}
 		w.Reset(upstream)
-		sender.Prepare(upstream, true, true, resp, nil)
+		sender.Prepare(upstream, true, true, upstreamResp, nil)
 		me.Clear()
 
 		filter.permissiveMode = permissiveMode
@@ -144,98 +146,141 @@ func FuzzHandler(f *testing.F) {
 			t.Fatalf("no response sent but %d IPs allowed", me.Len())
 		}
 
-		sentResp, err := w.Response()
+		resp, err := w.Response()
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		// if the request was never forwarded upstream we should never
-		// receive a successful response
-		if !sender.called && sentResp.Rcode == dns.RcodeSuccess {
-			t.Fatal("unexpected success response sent without upstream hit")
+		if !resp.Response {
+			t.Fatal("response doesn't have response bit set")
+		}
+		if !resp.RecursionAvailable {
+			t.Fatal("response doesn't have recursion available bit set")
+		}
+		if resp.Authoritative || resp.Zero || resp.AuthenticatedData || resp.Security || resp.CompactAnswers || resp.Delegation {
+			t.Fatal("response has superfluous bit set")
+		}
+		if req.RecursionDesired != resp.RecursionDesired {
+			t.Fatalf("request and response recursion desired does not match: want %t got %t", req.RecursionDesired, resp.RecursionDesired)
+		}
+		if !permissiveMode && req.Opcode != resp.Opcode {
+			t.Fatalf("request and response opcode does not match: want %d got %d", req.Opcode, resp.Opcode)
+		}
+
+		if !sender.called {
+			// if the request was never forwarded upstream we should never
+			// receive a successful response and no answers or authorities
+			// should be set
+			if rc := resp.Rcode; rc != dns.RcodeFormatError && rc != dns.RcodeServerFailure && rc != dns.RcodeRefused {
+				t.Fatalf("unexpected rcode in response sent without upstream hit: %d", rc)
+			}
+			if len(resp.Answer) > 0 || len(resp.Ns) > 0 {
+				t.Fatal("unexpected answers and authorities in response without upstream hit")
+			}
 		}
 		// if a response was received with a success rcode, only a few
 		// rcodes should ever be returned
-		if sender.called && resp.Rcode == dns.RcodeSuccess && !slices.Contains(returnedRcodes, sentResp.Rcode) {
-			t.Fatalf("unexpected response rcode: %d", sentResp.Rcode)
+		if sender.called && upstreamResp.Rcode == dns.RcodeSuccess && !slices.Contains(returnedRcodes, resp.Rcode) {
+			t.Fatalf("unexpected response rcode: %d", resp.Rcode)
 		}
 
 		// the request and response IDs and number of questions should
 		// always match
-		if sentResp.ID != req.ID {
-			t.Fatalf("response ID does not match request ID: want %d got %d", req.ID, sentResp.ID)
+		if resp.ID != req.ID {
+			t.Fatalf("response ID does not match request ID: want %d got %d", req.ID, resp.ID)
 		}
-		if len(sentResp.Question) > 1 {
-			t.Fatalf("response has more than 1 question: %d", len(sentResp.Question))
+		if len(resp.Question) > 1 {
+			t.Fatalf("response has more than 1 question: %d", len(resp.Question))
 		}
-		// responses over UDP should always have the same question name
-		// with the same casing
-		if udpUpstream && len(req.Question) > 0 && len(sentResp.Question) > 0 {
-			respQName := sentResp.Question[0].Header().Name
+
+		if len(req.Question) > 0 && len(resp.Question) > 0 {
 			reqQName := req.Question[0].Header().Name
-			if respQName != reqQName {
-				t.Fatalf("response question name does not match request question name: want %s got %s", reqQName, respQName)
+			respQName := resp.Question[0].Header().Name
+			// responses over UDP should always have the same question name
+			// with the same casing
+			if udpUpstream && respQName != reqQName {
+				t.Fatalf("UDP response question name does not match request question name: want %s got %s", reqQName, respQName)
+			}
+
+			if !permissiveMode {
+				lowerReqQName := utils.AsciiLower(reqQName)
+				lowerRespQName := utils.AsciiLower(respQName)
+				// the response question name should always match the
+				// request question name; if the upstream request is
+				// allowed or not, the response should have the question
+				// portion copied from the request
+				if lowerReqQName != lowerRespQName {
+					t.Fatalf("response question name does not case insensitively match request question name: want %s got %s", lowerReqQName, lowerRespQName)
+				}
+				if resp.Rcode == dns.RcodeSuccess && len(upstreamResp.Question) > 0 {
+					lowerUpstreamRespQName := utils.AsciiLower(upstreamResp.Question[0].Header().Name)
+					// if the upstream response was allowed the question
+					// name should match the original request
+					if lowerReqQName != lowerUpstreamRespQName {
+						t.Fatalf("upstream response question name does not case insensitively match request question name: want %s got %s", lowerReqQName, lowerUpstreamRespQName)
+					}
+				}
 			}
 		}
 
 		// responses over TCP should never be truncated
-		if !udpUpstream && !resp.Truncated && sentResp.Truncated {
+		if !udpUpstream && !upstreamResp.Truncated && resp.Truncated {
 			t.Fatal("unexpected truncated response over TCP")
 		}
 		// pseudo and additional records should always be stripped out
-		if len(sentResp.Pseudo) > 0 {
-			t.Fatalf("unexpected pseudo records in response: %d", len(sentResp.Pseudo))
+		if len(resp.Pseudo) > 0 {
+			t.Fatalf("unexpected pseudo records in response: %d", len(resp.Pseudo))
 		}
-		if len(sentResp.Extra) > 0 {
-			t.Fatalf("unexpected extra records in response: %d", len(sentResp.Extra))
+		if len(resp.Extra) > 0 {
+			t.Fatalf("unexpected extra records in response: %d", len(resp.Extra))
 		}
 		// authority records should only be in responses when the
 		// response has a non success rcode, otherwise they should
 		// be stripped out
-		if sentResp.Rcode == dns.RcodeSuccess && len(sentResp.Ns) > 0 {
-			t.Fatalf("unexpected authority records in response: %d", len(sentResp.Ns))
+		if resp.Rcode == dns.RcodeSuccess && len(resp.Ns) > 0 {
+			t.Fatalf("unexpected authority records in response: %d", len(resp.Ns))
 		}
 		// answer records should only be in responses when the response
 		// has a success rcode, otherwise they should be stripped out
-		if sentResp.Rcode != dns.RcodeSuccess && len(sentResp.Answer) > 0 {
-			t.Fatalf("unexpected answer records in response: %d", len(sentResp.Answer))
+		if resp.Rcode != dns.RcodeSuccess && len(resp.Answer) > 0 {
+			t.Fatalf("unexpected answer records in response: %d", len(resp.Answer))
 		}
 
 		// the response is passed through even when it isn't validated
 		// in permissive mode so we can't assert anything about the answers
-		if !filter.permissiveMode && sentResp.Rcode == dns.RcodeSuccess {
-			if len(sentResp.Answer) != len(resp.Answer) {
-				t.Fatalf("response has %d answers, expected %d", len(sentResp.Answer), len(resp.Answer))
+		if !filter.permissiveMode && resp.Rcode == dns.RcodeSuccess {
+			if len(resp.Answer) != len(upstreamResp.Answer) {
+				t.Fatalf("response has %d answers, expected %d", len(resp.Answer), len(upstreamResp.Answer))
 			}
-			for i, rr := range sentResp.Answer {
+			for i, rr := range resp.Answer {
 				rr.Header().TTL = 0
-				if !dns.Equal(rr, resp.Answer[i]) {
-					t.Fatalf("response answer %d does not match expected answer: want %+v got %+v", i, rr, resp.Answer[i])
+				if !dns.Equal(rr, upstreamResp.Answer[i]) {
+					t.Fatalf("response answer %d does not match expected answer: want %+v got %+v", i, rr, upstreamResp.Answer[i])
 				}
 			}
 		}
 
 		// if the response has a non-success rcode, no IPs should be allowed
-		var sentRespIPs map[netip.Addr]struct{}
+		var respIPs map[netip.Addr]struct{}
 		// all IPs should be allowed in permissive mode unless they were
 		// rejected by CIDR filtering
-		if sentResp.Rcode == dns.RcodeSuccess || filter.permissiveMode {
-			sentRespIPs = respIPSnapshot(sentResp)
+		if resp.Rcode == dns.RcodeSuccess || filter.permissiveMode {
+			respIPs = respIPSnapshot(resp)
 		}
 		allowedIPs := me.Snapshot()
-		if !filter.permissiveMode && len(sentRespIPs) != me.Len() {
-			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(sentRespIPs), me.Len())
+		if !filter.permissiveMode && len(respIPs) != me.Len() {
+			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(respIPs), me.Len())
 		}
 
 		// all IPs that were in the response to the client should be allowed
-		for ip := range sentRespIPs {
+		for ip := range respIPs {
 			if _, ok := allowedIPs[ip]; !ok {
 				t.Errorf("IP %s in client response is not allowed", ip)
 			}
 		}
 		// all IPs that were allowed should be in the original response
 		for ip := range allowedIPs {
-			if _, ok := respIPs[ip]; !ok {
+			if _, ok := upstreamRespIPs[ip]; !ok {
 				t.Errorf("allowed IP %s is not in the response", ip)
 			}
 		}

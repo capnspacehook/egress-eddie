@@ -109,23 +109,10 @@ func (s *singleFlightSender) SendRequest(ctx context.Context, req *dns.Msg) (*dn
 
 	// copy the response message to avoid callers causing races and
 	// set the ID to match the request
-	respCopy := resp.Copy()
+	respCopy := utils.DeepCloneMsg(resp)
 	respCopy.ID = req.ID
-	// dns.Msg.Copy does a shallow copy, so we need to create new slices
-	respCopy.Question = cloneRRs(resp.Question)
-	respCopy.Answer = cloneRRs(resp.Answer)
-	respCopy.Ns = cloneRRs(resp.Ns)
-	respCopy.Data = nil
 
 	return respCopy, nil
-}
-
-func cloneRRs(rrs []dns.RR) []dns.RR {
-	rrsCopy := make([]dns.RR, len(rrs))
-	for i, rr := range rrs {
-		rrsCopy[i] = rr.Clone()
-	}
-	return rrsCopy
 }
 
 func (s *singleFlightSender) TransportType() string {
