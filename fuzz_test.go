@@ -234,11 +234,15 @@ func FuzzHandler(f *testing.F) {
 		if len(resp.Extra) > 0 {
 			t.Fatalf("unexpected extra records in response: %d", len(resp.Extra))
 		}
-		// authority records should only be in responses when the
-		// response has a non success rcode, otherwise they should
-		// be stripped out
-		if resp.Rcode == dns.RcodeSuccess && len(resp.Ns) > 0 {
+		// authority records should be stripped from successful responses
+		// with answers, otherwise only SOAs may remain
+		if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 && len(resp.Ns) > 0 {
 			t.Fatalf("unexpected authority records in response: %d", len(resp.Ns))
+		}
+		for _, rr := range resp.Ns {
+			if _, ok := rr.(*dns.SOA); !ok {
+				t.Fatalf("unexpected non-SOA authority record in response: %s", rr)
+			}
 		}
 		// answer records should only be in responses when the response
 		// has a success rcode, otherwise they should be stripped out

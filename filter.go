@@ -943,7 +943,7 @@ func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes mat
 			// don't add nameservers as allowed targets to query
 			validateOnly = true
 		case *dns.SOA:
-			if err := f.stripSOA(answer, ri.Name, true); err != nil {
+			if err := f.handleSOA(answer, ri.Name, false); err != nil {
 				if errGate.stop(err) {
 					return ipsToAllow, targetsToAllow, errGate
 				}
@@ -1184,7 +1184,7 @@ func stripResponse(resp *dns.Msg) {
 func (f *Filter) deepStripResponse(ri types.RequestInfo, resp *dns.Msg) {
 	stripResponse(resp)
 
-	if resp.Rcode == dns.RcodeSuccess {
+	if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 {
 		// if the response is successful no authority records are
 		// required so strip it as well
 		resp.Ns = resp.Ns[:0]
@@ -1196,6 +1196,9 @@ func (f *Filter) deepStripResponse(ri types.RequestInfo, resp *dns.Msg) {
 		// ending with a dead target should return NXDOMAIN
 		resp.Answer = resp.Answer[:0]
 	}
+	// a successful response with no answers, or an unsuccessful
+	// response; either way authority records are needed, but
+	// should be stripped
 	if len(resp.Ns) == 0 {
 		return
 	}
@@ -1211,7 +1214,7 @@ func (f *Filter) deepStripResponse(ri types.RequestInfo, resp *dns.Msg) {
 		}
 		// skip SOA records that aren't an ancestor of the request's
 		// question name
-		if err := f.stripSOA(soa, qname, false); err != nil {
+		if err := f.handleSOA(soa, qname, true); err != nil {
 			continue
 		}
 
@@ -1220,9 +1223,9 @@ func (f *Filter) deepStripResponse(ri types.RequestInfo, resp *dns.Msg) {
 	resp.Ns = slices.Clip(strippedNS)
 }
 
-// stripSOA removes all fields from a SOA record that are not required for
-// normal usage.
-func (f *Filter) stripSOA(s *dns.SOA, qname string, keepSerial bool) error {
+// handleSOA checks that the owner name is below the question name,
+// clamps TTLs, and optionally strips other fields.
+func (f *Filter) handleSOA(s *dns.SOA, qname string, strip bool) error {
 	if !dnsutil.IsBelow(s.Hdr.Name, qname) {
 		return fmt.Errorf("SOA owner name %q is not below %q question name", s.Hdr.Name, qname)
 	}
@@ -1230,17 +1233,24 @@ func (f *Filter) stripSOA(s *dns.SOA, qname string, keepSerial bool) error {
 	s.Hdr.TTL = f.clampTTL(s.Hdr.TTL)
 	s.Minttl = f.clampTTL(s.Minttl)
 
+	if !strip {
+		// a mname of '.' is legal and should be allowed
+		if s.Ns != "." {
+			if err := ValidDomainName(s.Ns); err != nil {
+				return fmt.Errorf("validating SOA MNAME domain name %q: %w", s.Ns, err)
+			}
+		}
+		return nil
+	}
+
 	// zero out the SOA fields that should not be required for
 	// normal usage; they can be used as a covert channel as well
 	s.Ns = "."
 	s.Mbox = "."
+	s.Serial = 0
 	s.Refresh = 0
 	s.Retry = 0
 	s.Expire = 0
-
-	if !keepSerial {
-		s.Serial = 0
-	}
 
 	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/capnspacehook/egress-eddie/timedcache"
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 var answerIP = netip.MustParseAddr("93.184.216.34")
@@ -412,6 +413,7 @@ func drawResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns
 			ans.SVCB.Target = drawAnswerName(t, subFilters, true)
 		case *dns.NS:
 		case *dns.SOA:
+			ans.SOA.Ns = drawAnswerName(t, subFilters, true)
 		case *dns.MX:
 			ans.MX.Mx = drawAnswerName(t, subFilters, true)
 		case *dns.TXT:
@@ -443,6 +445,199 @@ func drawAnswerName(t *rapid.T, subFilters []SubFilterOptions, target bool) stri
 
 	name := GenLowerDomainName().Draw(t, "answerName")
 	return dnsutil.Fqdn(name)
+}
+
+func TestSOA(t *testing.T) {
+	const (
+		upstream = "tcp"
+		qname    = "my.example.com."
+		minTTL   = 30
+		maxTTL   = 24 * 60 * 60
+	)
+
+	// upstreamSOA returns SOA RDATA with every field set, so stripping
+	// and passing through can be told apart
+	upstreamSOA := func(minttl uint32) rdata.SOA {
+		return rdata.SOA{
+			Ns:      "ns1.example.com.",
+			Mbox:    "hostmaster.example.com.",
+			Serial:  12345,
+			Refresh: 23456,
+			Retry:   34567,
+			Expire:  45678,
+			Minttl:  minttl,
+		}
+	}
+
+	strippedSOA := func(minttl uint32) rdata.SOA {
+		return rdata.SOA{
+			Ns:     ".",
+			Mbox:   ".",
+			Minttl: minttl,
+		}
+	}
+	newSOA := func(owner string, class uint16, ttl uint32, data rdata.SOA) *dns.SOA {
+		return &dns.SOA{
+			Hdr: dns.Header{Name: owner, Class: class, TTL: ttl},
+			SOA: data,
+		}
+	}
+
+	authorities := func() []dns.RR {
+		return []dns.RR{
+			newSOA(qname, dns.ClassINET, 0, upstreamSOA(56789)),
+			newSOA("example.com.", dns.ClassINET, 100000, upstreamSOA(5)),
+			newSOA("other.net.", dns.ClassINET, 300, upstreamSOA(300)),
+			newSOA("example.com.", dns.ClassCHAOS, 300, upstreamSOA(300)),
+			&dns.NS{
+				Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
+				NS:  rdata.NS{Ns: "ns1.example.com."},
+			},
+		}
+	}
+	strippedAuthorities := func() []dns.RR {
+		return []dns.RR{
+			newSOA(qname, dns.ClassINET, minTTL, strippedSOA(56789)),
+			newSOA("example.com.", dns.ClassINET, maxTTL, strippedSOA(minTTL)),
+		}
+	}
+
+	newOpts := func(allowedRRs ...string) FilterOptions {
+		return FilterOptions{
+			Name:             "test",
+			ListenPort:       53,
+			MinTTL:           new(minTTL * time.Second),
+			MaxTTL:           new(maxTTL * time.Second),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{"*.example.com", "example.com"},
+			AllowedRRs:       allowedRRs,
+		}
+	}
+
+	logger := newTestLogger(t)
+
+	me := NewMockEnforcer(logger)
+	sender := &MockSender{}
+
+	tests := []struct {
+		name        string
+		opts        FilterOptions
+		qtype       uint16
+		rcode       uint16
+		answers     []dns.RR
+		authorities []dns.RR
+		wantAnswers []dns.RR
+		wantNs      []dns.RR
+	}{
+		{
+			name:        "NODATA keeps ancestor SOAs stripped",
+			opts:        newOpts("aaaa"),
+			qtype:       dns.TypeAAAA,
+			rcode:       dns.RcodeSuccess,
+			authorities: authorities(),
+			wantNs:      strippedAuthorities(),
+		},
+		{
+			name:        "NODATA for SOA query keeps ancestor SOAs stripped",
+			opts:        newOpts("soa"),
+			qtype:       dns.TypeSOA,
+			rcode:       dns.RcodeSuccess,
+			authorities: authorities(),
+			wantNs:      strippedAuthorities(),
+		},
+		{
+			name:        "NXDOMAIN keeps ancestor SOAs stripped",
+			opts:        newOpts("aaaa"),
+			qtype:       dns.TypeAAAA,
+			rcode:       dns.RcodeNameError,
+			authorities: authorities(),
+			wantNs:      strippedAuthorities(),
+		},
+		{
+			name:  "SOA answer kept and authorities removed",
+			opts:  newOpts("soa"),
+			qtype: dns.TypeSOA,
+			rcode: dns.RcodeSuccess,
+			answers: []dns.RR{
+				newSOA(qname, dns.ClassINET, 0, upstreamSOA(5)),
+			},
+			authorities: authorities(),
+			wantAnswers: []dns.RR{
+				// every field is passed through unchanged except
+				// the TTL and MINIMUM, which are clamped
+				newSOA(qname, dns.ClassINET, minTTL, upstreamSOA(minTTL)),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			is := is.New(t)
+
+			config := &Config{
+				TableName:       "egress-eddie",
+				Filters:         []FilterOptions{tt.opts},
+				sender:          sender,
+				enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
+			}
+			if err := checkConfig(config); err != nil {
+				t.Fatalf("checking config: %v", err)
+			}
+
+			filters, err := CreateFilters(logger, config, false, *testDebugLogging)
+			if err != nil {
+				t.Fatalf("creating servers: %v", err)
+			}
+			t.Cleanup(func() { CloseFilters(filters) })
+
+			filter := filters[0]
+			w := NewMockResponseWriter("mock")
+
+			req := dns.NewMsg(qname, tt.qtype)
+			upstreamResp := utils.DeepCloneMsg(req)
+			dnsutil.SetReply(upstreamResp, req)
+			upstreamResp.Rcode = tt.rcode
+			upstreamResp.Answer = tt.answers
+			upstreamResp.Ns = tt.authorities
+
+			w.Reset(upstream)
+			sender.Prepare(upstream, true, true, upstreamResp, nil)
+			me.Clear()
+
+			filter.handleRequest(t.Context(), logger, w, req)
+			t.Cleanup(func() {
+				for _, sf := range filter.subFilters {
+					sf.allowedTargets.Clear()
+				}
+			})
+
+			resp, err := w.Response()
+			if err != nil {
+				t.Fatalf("getting response: %v", err)
+			}
+
+			is.Equal(resp.Rcode, tt.rcode)
+			compareSOAs(is, resp.Answer, tt.wantAnswers)
+			compareSOAs(is, resp.Ns, tt.wantNs)
+		})
+	}
+}
+
+func compareSOAs(is *is.I, got, want []dns.RR) {
+	is.Helper()
+
+	is.Equal(len(got), len(want))
+	for i, rr := range got {
+		soa, ok := rr.(*dns.SOA)
+		is.True(ok)
+		wantSOA, ok := want[i].(*dns.SOA)
+		is.True(ok)
+
+		is.Equal(soa.Hdr.Name, wantSOA.Hdr.Name)
+		is.Equal(soa.Hdr.Class, wantSOA.Hdr.Class)
+		is.Equal(soa.Hdr.TTL, wantSOA.Hdr.TTL)
+		is.Equal(soa.SOA, wantSOA.SOA)
+	}
 }
 
 // exchangeWant is what one mode should make of an exchange: the response the

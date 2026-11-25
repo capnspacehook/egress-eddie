@@ -361,7 +361,7 @@ type soaWant struct {
 // is the DNS library's ancestor check rather than code under test, so it's safe
 // to share here.
 func (m *model) expectedAuthority(req, resp *dns.Msg) []soaWant {
-	if resp.Rcode == dns.RcodeSuccess {
+	if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 {
 		return nil
 	}
 
