@@ -1,1015 +1,1272 @@
 package egresseddie
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"io"
+	"math"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/florianl/go-nfqueue"
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
-	"github.com/mdlayher/netlink"
+	"code.dny.dev/ssrf"
+	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
+	"codeberg.org/miekg/dns/pkg/pool"
+	"codeberg.org/miekg/dns/svcb"
+	"github.com/google/nftables"
 	"go.uber.org/zap"
-	"golang.org/x/sys/unix"
+	"golang.org/x/net/netutil"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
+	"github.com/capnspacehook/egress-eddie/assert"
+	"github.com/capnspacehook/egress-eddie/resolve"
 	"github.com/capnspacehook/egress-eddie/timedcache"
+	"github.com/capnspacehook/egress-eddie/types"
 )
 
 const (
-	// from github.com/torvalds/linux/tree/master/include/uapi/linux/netfilter/nf_conntrack_common.h
-	stateEstablished = iota
-	stateRelated
-	stateNew
-	stateIsReply
-	stateEstablishedReply = stateEstablished + stateIsReply
-	stateRelatedReply     = stateRelated + stateIsReply
-	stateUntracked        = 7
+	listPortSetName = "ee-listen-ports"
 
-	// give DNS connections a minute to finish max
-	// TODO: should this be configurable?
-	dnsQueryTimeout = time.Minute
+	matchAllSubfilters = matchResult(math.MaxUint64)
 )
 
-type FilterManager struct {
-	signaler *signaler
+var globalRequestID atomic.Uint64
 
-	started bool
+type Filter struct {
+	name                string
+	maxInFlightRequests uint
+	maxTCPConns         uint
+	minTTLSecs          uint32
+	maxTTLSecs          uint32
+	action              disallowedAction
 
+	subFilters []subFilter
+
+	permissiveMode bool
 	fullDNSLogging bool
 	logger         *zap.Logger
 
-	queueNum4 uint16
-	queueNum6 uint16
+	sem *semaphore.Weighted
 
-	dnsRespNF4 enforcer
-	dnsRespNF6 enforcer
+	enforcer Enforcer
 
-	filters []*filter
+	udpSender   resolve.DNSSender
+	tcpSender   resolve.DNSSender
+	addrChecker *ssrf.Guardian
+
+	udpSrv *dns.Server
+	tcpSrv *dns.Server
 }
 
-type filter struct {
-	dnsReqSignaler  *signaler
-	genericSignaler *signaler
-	cachingSignaler *signaler
+type subFilter struct {
+	opts *SubFilterOptions
 
-	started bool
-	wg      sync.WaitGroup
+	subEnforcer SubEnforcer
 
-	opts *FilterOptions
-
-	fullDNSLogging bool
-	logger         *zap.Logger
-
-	dnsReqNF4  enforcer
-	dnsReqNF6  enforcer
-	genericNF4 enforcer
-	genericNF6 enforcer
-
-	res resolver
-
-	connections         *timedcache.TimedCache[connectionID]
-	allowedIPs          *timedcache.TimedCache[netip.Addr]
-	additionalHostnames *timedcache.TimedCache[string]
-
-	isSelfFilter bool
+	// allowedTargets is a list of domains that were allowed by AllowedTargets
+	// and should be allowed to be in request and response question names.
+	allowedTargets *timedcache.TimedCache[string, struct{}]
 }
 
-type signaler struct {
-	readyCh chan struct{}
-	abortCh chan struct{}
+type Enforcer interface {
+	AddSubEnforcer(name string) (SubEnforcer, error)
+	Begin() (EnforcerBatch, error)
 }
 
-func newSignaler() *signaler {
-	return &signaler{
-		readyCh: make(chan struct{}),
-		abortCh: make(chan struct{}),
-	}
+type SubEnforcer interface {
+	Name() string
+	IPv4Set() *nftables.Set
+	IPv6Set() *nftables.Set
 }
 
-func (s *signaler) ready() {
-	close(s.readyCh)
+type EnforcerBatch interface {
+	Allow(se SubEnforcer, ipsToAllow map[netip.Addr]uint32) error
+	Commit() error
 }
 
-func (s *signaler) isReady() <-chan struct{} {
-	return s.readyCh
-}
-
-func (s *signaler) abort() {
-	close(s.abortCh)
-}
-
-func (s *signaler) shouldAbort() <-chan struct{} {
-	return s.abortCh
-}
-
-// connectionID is used to correlate DNS requests and responses from
-// the same connection
-type connectionID struct {
-	isUDP bool
-	src   netip.AddrPort
-	dst   netip.AddrPort
-}
-
-func (c connectionID) String() string {
-	var b strings.Builder
-
-	if c.isUDP {
-		b.WriteString("udp")
-	} else {
-		b.WriteString("tcp")
-	}
-	b.WriteRune('|')
-	b.WriteString(c.src.String())
-	b.WriteRune('-')
-	b.WriteString(c.dst.String())
-
-	return b.String()
-}
-
-type enforcer interface {
-	SetVerdict(id uint32, verdict int) error
-	Close() error
-}
-
-type resolver interface {
-	LookupNetIP(ctx context.Context, network string, host string) ([]netip.Addr, error)
-	LookupAddr(ctx context.Context, addr string) ([]string, error)
-}
-
-type enforcerCreator func(ctx context.Context, logger *zap.Logger, queueNum uint16, ipv6 bool, hook nfqueue.HookFunc) (enforcer, error)
-
-// CreateFilters creates packet filters. The returned FilterManager can
-// be used to start or stop packet filtering.
-func CreateFilters(ctx context.Context, logger *zap.Logger, config *Config, fullDNSLogging bool) (*FilterManager, error) {
-	f := FilterManager{
-		signaler:       newSignaler(),
-		fullDNSLogging: fullDNSLogging,
-		logger:         logger,
-		queueNum4:      config.InboundDNSQueue.IPv4,
-		queueNum6:      config.InboundDNSQueue.IPv6,
-		filters:        make([]*filter, len(config.Filters)),
-	}
-
-	// if mock enforcers and resolver is not set, use real ones
-	newEnforcer := config.enforcerCreator
-	if newEnforcer == nil {
-		newEnforcer = openNfQueue
-	}
-	res := config.resolver
-	if res == nil {
-		res = &net.Resolver{}
-	}
-
-	nf4, nf6, err := openNfQueues(ctx, logger, config.InboundDNSQueue, newEnforcer, func(ipv6 bool) nfqueue.HookFunc {
-		return newDNSResponseCallback(&f, ipv6)
-	})
+func ListenAndFilter(ctx context.Context, logger *zap.Logger, config *Config, permissiveMode bool, fullDNSLogging bool) error {
+	filters, err := CreateFilters(logger, config, permissiveMode, fullDNSLogging)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	f.dnsRespNF4 = nf4
-	f.dnsRespNF6 = nf6
+	defer CloseFilters(filters)
 
-	for i := range config.Filters {
-		isSelfFilter := config.SelfDNSQueue == config.Filters[i].DNSQueue
-		filter, err := createFilter(ctx, logger, &config.Filters[i], isSelfFilter, f.fullDNSLogging, newEnforcer, res)
+	return startAll(ctx, logger, filters)
+}
+
+// CreateFilters initializes a UDP and TCP filter DNS server for every
+// filter in config; none are started.
+func CreateFilters(logger *zap.Logger, config *Config, permissiveMode, fullDNSLogging bool) ([]*Filter, error) {
+	udpSender := config.sender
+	tcpSender := config.sender
+	if config.sender == nil {
+		if config.ResolveWithDoT {
+			dotSender, err := resolve.NewDoTSender(config.ResolverIP, config.TLSServerName)
+			if err != nil {
+				return nil, err
+			}
+			dotSender = resolve.NewSemaphoreSender(dotSender, *config.MaxUpstreamRequests)
+			// group semantically equivalent together to prevent spurious
+			// TLS handshakes and round trips
+			dotSender = resolve.NewSingleFlightSender(dotSender)
+			udpSender = dotSender
+			tcpSender = dotSender
+		} else if config.ResolveWithDoH {
+			dohSender, err := resolve.NewDoHSender(config.DoHURL, config.TLSServerName)
+			if err != nil {
+				return nil, err
+			}
+			dohSender = resolve.NewSemaphoreSender(dohSender, *config.MaxUpstreamRequests)
+			udpSender = dohSender
+			tcpSender = dohSender
+		} else {
+			var err error
+			udpSender, tcpSender, err = resolve.NewUDPTCPSenders(config.ResolverIP)
+			if err != nil {
+				return nil, err
+			}
+			// assign separate semaphores for UDP and TCP senders to
+			// prevent port exhaustion for their respective protocols
+			udpSender = resolve.NewSemaphoreSender(udpSender, *config.MaxUpstreamRequests)
+			tcpSender = resolve.NewSemaphoreSender(tcpSender, *config.MaxUpstreamRequests)
+		}
+	}
+
+	createEnforcer := config.enforcerCreator
+	var table *nftables.Table
+	if createEnforcer == nil {
+		nft, err := nftables.New()
 		if err != nil {
-			// TODO: stop other filters here
+			return nil, fmt.Errorf("creating nftables connection: %w", err)
+		}
+		table, err = findOrCreateTable(nft, config.TableName)
+		if err != nil {
+			return nil, err
+		}
+		if err := createPortSet(config, nft, table); err != nil {
 			return nil, err
 		}
 
-		f.filters[i] = filter
+		createEnforcer = func(name string, logger *zap.Logger) Enforcer {
+			return newNFTEnforcer(name, table, logger)
+		}
 	}
+
+	filters := make([]*Filter, 0, len(config.Filters))
+	for _, opts := range config.Filters {
+		f, err := createFilter(logger, opts, createEnforcer, permissiveMode, fullDNSLogging, udpSender, tcpSender)
+		if err != nil {
+			CloseFilters(filters)
+			return nil, err
+		}
+		filters = append(filters, f)
+	}
+
+	return filters, nil
+}
+
+func startAll(ctx context.Context, logger *zap.Logger, filters []*Filter) error {
+	group, ctx := errgroup.WithContext(ctx)
+	for _, f := range filters {
+		udpLogger := f.logger.With(zap.String("proto", "udp"))
+		group.Go(func() error {
+			return serve(ctx, udpLogger, f.udpSrv)
+		})
+		tcpLogger := f.logger.With(zap.String("proto", "tcp"))
+		group.Go(func() error {
+			return serve(ctx, tcpLogger, f.tcpSrv)
+		})
+	}
+
+	logger.Info("started filtering")
+
+	return group.Wait()
+}
+
+// Name returns the name of the filter this server serves.
+func (f *Filter) Name() string {
+	return f.name
+}
+
+func (f *Filter) Handler() dns.Handler {
+	return f
+}
+
+func CloseFilters(filters []*Filter) {
+	for _, f := range filters {
+		for _, sf := range f.subFilters {
+			sf.close()
+		}
+	}
+}
+
+func createFilter(logger *zap.Logger, opts FilterOptions, createEnforcer EnforcerCreator, permissiveMode, fullDNSLogging bool, udpSender, tcpSender resolve.DNSSender) (*Filter, error) {
+	filterLogger := logger.With(zap.String("filter.name", opts.Name))
+	f := Filter{
+		name:                opts.Name,
+		maxInFlightRequests: *opts.MaxInFlightRequests,
+		maxTCPConns:         *opts.MaxTCPConnections,
+		minTTLSecs:          opts.minTTLSecs,
+		maxTTLSecs:          opts.maxTTLSecs,
+		action:              opts.action,
+		permissiveMode:      permissiveMode,
+		fullDNSLogging:      fullDNSLogging,
+		logger:              filterLogger,
+		enforcer:            createEnforcer(opts.Name, filterLogger),
+		udpSender:           udpSender,
+		tcpSender:           tcpSender,
+	}
+	if *opts.MaxInFlightRequests > 0 {
+		f.sem = semaphore.NewWeighted(int64(*opts.MaxInFlightRequests))
+	}
+
+	var allowedIPv4Prefixes []netip.Prefix
+	var allowedIPv6Prefixes []netip.Prefix
+	for _, prefix := range opts.AllowedAnswerCIDRs {
+		if prefix.Addr().Is4() {
+			allowedIPv4Prefixes = append(allowedIPv4Prefixes, prefix)
+		} else {
+			allowedIPv6Prefixes = append(allowedIPv6Prefixes, prefix)
+		}
+	}
+
+	var disallowedIPv4Prefixes []netip.Prefix
+	var disallowedIPv6Prefixes []netip.Prefix
+	for _, prefix := range opts.DisallowedAnswerCIDRs {
+		if prefix.Addr().Is4() {
+			disallowedIPv4Prefixes = append(disallowedIPv4Prefixes, prefix)
+		} else {
+			disallowedIPv6Prefixes = append(disallowedIPv6Prefixes, prefix)
+		}
+	}
+	disallowedIPv4Prefixes = slices.Clip(disallowedIPv4Prefixes)
+	disallowedIPv6Prefixes = slices.Clip(disallowedIPv6Prefixes)
+
+	f.addrChecker = ssrf.New(
+		ssrf.WithAllowedV4Prefixes(allowedIPv4Prefixes...),
+		ssrf.WithAllowedV6Prefixes(allowedIPv6Prefixes...),
+		ssrf.WithDeniedV4Prefixes(disallowedIPv4Prefixes...),
+		ssrf.WithDeniedV6Prefixes(disallowedIPv6Prefixes...),
+	)
+
+	f.subFilters = make([]subFilter, len(opts.SubFilters))
+	for i, sfOpt := range opts.SubFilters {
+		sf, err := createSubFilter(filterLogger, &sfOpt, f.enforcer)
+		if err != nil {
+			return nil, err
+		}
+		f.subFilters[i] = sf
+	}
+
+	f.udpSrv = f.newServer(opts.ListenPort, "udp", 0)
+	f.tcpSrv = f.newServer(opts.ListenPort, "tcp", *opts.MaxTCPConnections)
 
 	return &f, nil
 }
 
-// Start starts packet filtering.
-func (f *FilterManager) Start() {
-	// Let the DNS response callback know everything is setup. The
-	// callback will be executing on another goroutine started by
-	// nfqueue.RegisterWithErrorFunc, but only after a packet is
-	// received on its nfqueue.
-	f.signaler.ready()
-
-	for i := range f.filters {
-		f.filters[i].start()
+func createSubFilter(logger *zap.Logger, opts *SubFilterOptions, enforcer Enforcer) (subFilter, error) {
+	subFilterLogger := logger.With(zap.String("sub.name", opts.Name))
+	sf := subFilter{
+		opts:           opts,
+		allowedTargets: timedcache.New[string, struct{}](subFilterLogger),
 	}
 
-	f.started = true
-}
-
-// Stop stops packet filtering and cleans up owned resources.
-func (f *FilterManager) Stop() {
-	// if the filters have not been started yet, tell running goroutines
-	// to abort and finish
-	if !f.started {
-		f.signaler.abort()
-	}
-
-	if f.dnsRespNF4 != nil {
-		f.dnsRespNF4.Close()
-	}
-	if f.dnsRespNF6 != nil {
-		f.dnsRespNF6.Close()
-	}
-
-	for i := range f.filters {
-		f.filters[i].close()
-	}
-}
-
-func createFilter(ctx context.Context, logger *zap.Logger, opts *FilterOptions, isSelfFilter, fullDNSLogging bool, newEnforcer enforcerCreator, res resolver) (*filter, error) {
-	filterLogger := logger
-	if opts.Name != "" {
-		filterLogger = filterLogger.With(zap.String("filter.name", opts.Name))
-	}
-
-	f := filter{
-		dnsReqSignaler:  newSignaler(),
-		genericSignaler: newSignaler(),
-		cachingSignaler: newSignaler(),
-		opts:            opts,
-		fullDNSLogging:  fullDNSLogging,
-		logger:          filterLogger,
-		res:             res,
-		connections:     timedcache.New[connectionID](logger, true),
-		isSelfFilter:    isSelfFilter,
-	}
-
-	if opts.TrafficQueue.eitherSet() {
-		f.allowedIPs = timedcache.New[netip.Addr](f.logger, false)
-		f.additionalHostnames = timedcache.New[string](filterLogger, false)
-
-		nf4, nf6, err := openNfQueues(ctx, filterLogger, opts.TrafficQueue, newEnforcer, func(ipv6 bool) nfqueue.HookFunc {
-			return newGenericCallback(ctx, &f, ipv6)
-		})
-		if err != nil {
-			return nil, fmt.Errorf("error starting traffic nfqueues: %w", err)
-		}
-		f.genericNF4 = nf4
-		f.genericNF6 = nf6
-
-		if len(f.opts.CachedHostnames) > 0 {
-			f.wg.Add(1)
-			go func() {
-				defer f.wg.Done()
-
-				f.cacheHostnames(ctx, filterLogger)
-			}()
-		}
-	}
-
-	if opts.DNSQueue.eitherSet() {
-		nf4, nf6, err := openNfQueues(ctx, filterLogger, opts.DNSQueue, newEnforcer, func(ipv6 bool) nfqueue.HookFunc {
-			return newDNSRequestCallback(&f, ipv6)
-		})
-		if err != nil {
-			return nil, fmt.Errorf("error starting DNS nfqueues: %w", err)
-		}
-		f.dnsReqNF4 = nf4
-		f.dnsReqNF6 = nf6
-
-	}
-
-	return &f, nil
-}
-
-func openNfQueues(ctx context.Context, logger *zap.Logger, queues queue, newEnforcer enforcerCreator, hookGen func(ipv6 bool) nfqueue.HookFunc) (nf4 enforcer, nf6 enforcer, err error) {
-	if queues.IPv4 != 0 {
-		nf4, err = newEnforcer(ctx, logger, queues.IPv4, false, hookGen(false))
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	if queues.IPv6 != 0 {
-		nf6, err = newEnforcer(ctx, logger, queues.IPv6, true, hookGen(true))
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-
-	return nf4, nf6, nil
-}
-
-func openNfQueue(ctx context.Context, logger *zap.Logger, queueNum uint16, ipv6 bool, hook nfqueue.HookFunc) (enforcer, error) {
-	afFamily := unix.AF_INET
-	if ipv6 {
-		afFamily = unix.AF_INET6
-	}
-
-	nfqConf := nfqueue.Config{
-		NfQueue:      queueNum,
-		MaxPacketLen: 0xffff,
-		MaxQueueLen:  0xffff,
-		AfFamily:     uint8(afFamily),
-		Copymode:     nfqueue.NfQnlCopyPacket,
-		Flags:        nfqueue.NfQaCfgFlagConntrack,
-	}
-
-	nf, err := nfqueue.Open(&nfqConf)
+	se, err := enforcer.AddSubEnforcer(opts.Name)
 	if err != nil {
-		return nil, fmt.Errorf("error opening nfqueue: %w", err)
+		return subFilter{}, fmt.Errorf("adding sub enforcer %q: %w", opts.Name, err)
+	}
+	sf.subEnforcer = se
+
+	return sf, nil
+}
+
+func (sf *subFilter) close() {
+	sf.allowedTargets.Stop()
+}
+
+func (f *Filter) newServer(listenPort uint16, network string, maxTCPConns uint) *dns.Server {
+	srv := dns.NewServer()
+	srv.Addr = ":" + strconv.FormatUint(uint64(listenPort), 10)
+	srv.Net = network
+	srv.UDPSize = dns.DefaultMsgSize
+	srv.MsgPool = pool.New(srv.UDPSize)
+
+	// Limit the number of TCP connections if configured
+	if network == "tcp" && maxTCPConns > 0 {
+		srv.ListenFunc = func(s *dns.Server) {
+			s.Listener = netutil.LimitListener(s.Listener, int(maxTCPConns))
+		}
 	}
 
-	// close the nfqueue connection in case of an error
-	var ok bool
-	defer func() {
-		if !ok {
-			nf.Close()
+	srv.MsgInvalidFunc = f.handleInvalidMsg
+	srv.MsgAcceptFunc = f.handleMsgAccept
+	srv.Handler = f
+
+	return srv
+}
+
+func serve(ctx context.Context, logger *zap.Logger, srv *dns.Server) error {
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func(_ context.Context) { close(started) }
+
+	serveErrorC := make(chan error, 1)
+	go func() {
+		err := srv.ListenAndServe()
+		if err != nil {
+			logger.Error("serving", zap.Error(err))
 		}
+		serveErrorC <- err
 	}()
 
-	// Set options to the nfqueue's netlink socket if possible to enable
-	// better error messages and more strict checking of arguments from
-	// the kernel. Ignore ENOPROTOOPT errors, that just means the kernel
-	// doesn't support that option.
-	err = nf.Con.SetOption(netlink.ExtendedAcknowledge, true)
-	if err != nil && !errors.Is(err, unix.ENOPROTOOPT) {
-		return nil, fmt.Errorf("error setting ExtendedAcknowledge netlink option: %w", err)
-	}
-	err = nf.Con.SetOption(netlink.GetStrictCheck, true)
-	if err != nil && !errors.Is(err, unix.ENOPROTOOPT) {
-		return nil, fmt.Errorf("error setting GetStrictCheck netlink option: %w", err)
-	}
-
-	if err := nf.RegisterWithErrorFunc(ctx, hook, newErrorCallback(logger)); err != nil {
-		return nil, fmt.Errorf("error registering nfqueue: %w", err)
-	}
-
-	ok = true
-
-	return nf, nil
-}
-
-func (f *filter) start() {
-	if f.opts.DNSQueue.eitherSet() {
-		f.dnsReqSignaler.ready()
-	}
-	if f.opts.TrafficQueue.eitherSet() {
-		f.genericSignaler.ready()
-	}
-	if len(f.opts.CachedHostnames) > 0 {
-		f.cachingSignaler.ready()
-	}
-
-	f.started = true
-}
-
-func (f *filter) cacheHostnames(ctx context.Context, logger *zap.Logger) {
-	// wait until the filter manager is setup to prevent race conditions
 	select {
-	case <-f.cachingSignaler.isReady():
-	case <-f.cachingSignaler.shouldAbort():
-		// the filter manager has been stopped before it was started,
-		// return so the parent filter can finish cleaning up
+	case err := <-serveErrorC:
+		return err
+	case <-started:
+	}
+
+	select {
+	case err := <-serveErrorC:
+		return err
+	case <-ctx.Done():
+	}
+
+	// give a small window to finish handling in-flight requests
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	logger.Info("shutting down")
+	srv.Shutdown(ctx)
+
+	return <-serveErrorC
+}
+
+func (f *Filter) handleInvalidMsg(req *dns.Msg, err error) {
+	f.logger.Warn("invalid DNS message", zap.Error(err))
+}
+
+func (f *Filter) handleMsgAccept(m *dns.Msg) dns.MsgAcceptAction {
+	return dns.MsgAccept
+}
+
+func (f *Filter) newErrorGate() *errorGate {
+	return &errorGate{permissive: f.permissiveMode}
+}
+
+func (f *Filter) finalError(errGate *errorGate) *filterError {
+	if f.permissiveMode && !errGate.empty() {
+		return errGate.disallowedError()
+	}
+	return nil
+}
+
+func (f *Filter) ServeDNS(ctx context.Context, w dns.ResponseWriter, req *dns.Msg) {
+	dstAddr, err := netAddrToAddrPort(w.RemoteAddr())
+	if err != nil {
+		err := fmt.Errorf("converting remote address: %w", err)
+		f.logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
+		return
+	}
+	id := strconv.FormatUint(globalRequestID.Add(1), 16)
+	logger := f.logger.With(zap.String("id", id), zap.Stringer("conn.src", dstAddr))
+
+	f.handleRequest(ctx, logger, w, req)
+}
+
+func (f *Filter) handleRequest(ctx context.Context, logger *zap.Logger, w dns.ResponseWriter, req *dns.Msg) {
+	logger.Info("received request", dnsFields(req, f.fullDNSLogging)...)
+
+	isUDP := dnsutil.Network(w) == "udp"
+	resp, filterErr := f.forwardRequest(ctx, logger, req, isUDP)
+	if filterErr != nil {
+		var rcode uint16
+
+		err := filterErr.error
+		if filterErr.serveFail {
+			if resp != nil {
+				logger.Warn("failed to handle response", f.dropErrorFields(err, resp)...)
+			} else {
+				logger.Warn("failed to handle request", f.dropErrorFields(err, req)...)
+			}
+			if errors.Is(err, types.ErrLimitReached) {
+				// if we've reached a limit don't return a SRVFAIL
+				// which will likely cause the client to immediately
+				// retry, exacerbating things
+				return
+			}
+
+			// if this an error on our part let the client know
+			rcode = dns.RcodeServerFailure
+		} else {
+			if resp != nil {
+				logger.Info("response rejected", f.dropReasonFields(err, resp)...)
+			} else {
+				logger.Info("request rejected", f.dropReasonFields(err, req)...)
+			}
+
+			// if the request is malformed let the client know
+			// unless the disallowed action is to drop, then honor
+			// that
+			isMalformed := errors.Is(filterErr, errMalformed)
+			if resp == nil && f.action != drop && isMalformed {
+				rcode = dns.RcodeFormatError
+			} else if !f.permissiveMode {
+				// requests are not disallowed in permissive mode so
+				// no action will be taken
+				switch f.action {
+				case drop:
+					return
+				case refuseRcode:
+					rcode = dns.RcodeRefused
+				case nxdomainRcode:
+					rcode = dns.RcodeNameError
+				}
+			}
+
+			// let the client know if the upstream response was
+			// malformed, the response will be non-nil if we're
+			// in permissive mode
+			if resp != nil && isMalformed && f.permissiveMode {
+				rcode = dns.RcodeServerFailure
+			}
+		}
+
+		// send the response we have through if we're in permissive mode,
+		// but create a response if we don't have one
+		if !f.permissiveMode || resp == nil || rcode == dns.RcodeServerFailure {
+			resp = createResponse(req, rcode)
+
+			// attempt to pack the response, remove all sections we haven't
+			// already if we can't and send a SERVFAIL
+			if err := resp.Pack(); err != nil {
+				logger.Warn("failed to pack response, stripping sections and sending SERVFAIL", f.dropErrorFields(err, resp)...)
+
+				resp.Question = resp.Question[:0]
+				resp.Answer = resp.Answer[:0]
+				resp.Ns = resp.Ns[:0]
+				resp.Rcode = dns.RcodeServerFailure
+				resp.Data = resp.Data[:0]
+			}
+		}
+	}
+	logger.Info("sending response", dnsFields(resp, f.fullDNSLogging)...)
+
+	if _, err := io.Copy(w, resp); err != nil {
+		logger.Warn("failed to send response", f.dropErrorFields(err, resp)...)
 		return
 	}
 
-	logger.Debug("starting cache loop")
+	logger.Debug("handled request")
+}
 
-	var (
-		// add to the user supplied duration to ensure there isn't a
-		// window where hostnames are not allowed
-		ttl   = f.opts.ReCacheEvery + dnsQueryTimeout
-		timer = time.NewTimer(f.opts.ReCacheEvery)
-	)
+func (f *Filter) forwardRequest(ctx context.Context, logger *zap.Logger, req *dns.Msg, isUDP bool) (resp *dns.Msg, retErr *filterError) {
+	errGate := f.newErrorGate()
 
-	for {
-		for i := range f.opts.CachedHostnames {
-			logger.Info("caching lookup of hostname", zap.String("hostname", f.opts.CachedHostnames[i]))
-			addrs, err := f.res.LookupNetIP(ctx, "ip", f.opts.CachedHostnames[i])
-			if err != nil {
-				var dnsErr *net.DNSError
-				if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-					logger.Warn("could not resolve hostname", zap.String("hostname", f.opts.CachedHostnames[i]))
-					continue
-				}
-				logger.Error("error resolving hostname", zap.String("hostname", f.opts.CachedHostnames[i]), zap.NamedError("error", err))
-				continue
-			}
-
-			for i := range addrs {
-				logger.Info("allowing IP from cached lookup", zap.Stringer("ip", addrs[i]))
-				f.allowedIPs.AddEntry(addrs[i], ttl)
-
-				// If the IP address is an IPv4-mapped IPv6 address,
-				// add the unwrapped IPv4 address too. That is what
-				// will most likely be used.
-				if addrs[i].Is4In6() {
-					addrs[i] = addrs[i].Unmap()
-					logger.Info("allowing IP from cached lookup", zap.Stringer("ip", addrs[i]))
-					f.allowedIPs.AddEntry(addrs[i], ttl)
-				}
-			}
+	if f.sem != nil {
+		if !f.sem.TryAcquire(1) {
+			return nil, errGate.serveFailError(types.ErrLimitReached)
 		}
+		defer f.sem.Release(1)
+	}
 
-		timer.Reset(f.opts.ReCacheEvery)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
+	defer func() {
+		if r := recover(); r != nil {
+			// don't return panics as errors in tests
+			if assert.Enabled {
+				panic(r)
 			}
-			logger.Debug("exiting cache loop")
+			err := fmt.Errorf("panic: %v", r)
+			retErr = errGate.serveFailError(err)
+		}
+	}()
+
+	// skip unpacking again if the message was never unpacked originally,
+	// this should only be possible in tests where handleRequest is called
+	// with a request directly
+	if len(req.Data) > 0 {
+		// the server will stop unpacking at the question section but we
+		// want to unpack everything to check it thoroughly
+		req.Options = dns.MsgOptionUnpack
+		if err := req.Unpack(); err != nil {
+			errGate.add(fmt.Errorf("%w: unpacking request: %w", errMalformed, err))
+			return nil, errGate.disallowedError()
+		}
+	}
+
+	ri, reqRes, err := f.validateRequest(req)
+	if err != nil && errGate.stop(err) {
+		return nil, errGate.disallowedError()
+	}
+
+	var udpUpstream bool
+	sender := f.tcpSender
+	if isUDP {
+		sender = f.udpSender
+		udpUpstream = sender.TransportType() == "udp"
+	}
+
+	// randomize the ID and question name, this will help detect
+	// blind spoofing attempts if we're forwarding over UDP
+	randomizeRequest(&ri, req, udpUpstream)
+
+	var reqRespReset bool
+	defer func() {
+		if !reqRespReset {
+			restoreRequestResponse(ri, req, resp, udpUpstream)
+		}
+	}()
+
+	if err := prepareForwardRequest(req, isUDP); err != nil {
+		return nil, errGate.serveFailError(err)
+	}
+
+	logger.Debug("forwarding request", dnsFields(req, f.fullDNSLogging)...)
+	resp, err = sender.SendRequest(ctx, req)
+	if err != nil {
+		return nil, errGate.serveFailError(err)
+	}
+	logger.Debug("received response", dnsFields(resp, f.fullDNSLogging)...)
+
+	ipsToAllow, targetsToAllow, err := f.validateResponse(ri, resp, reqRes, udpUpstream)
+	if err != nil && errGate.stop(err) {
+		return resp, errGate.disallowedError()
+	}
+
+	// restore the request and response IDs and names so logs will be
+	// accurate and callers can match the request to the response
+	restoreRequestResponse(ri, req, resp, udpUpstream)
+	reqRespReset = true
+
+	if err := f.prepareResponse(ri, req, resp, isUDP); err != nil {
+		return resp, errGate.serveFailError(err)
+	}
+
+	// don't handle answers if the response is not success
+	if resp.Rcode != dns.RcodeSuccess {
+		return resp, f.finalError(errGate)
+	}
+
+	if err := f.handleAnswers(ipsToAllow, targetsToAllow, reqRes); err != nil {
+		return resp, errGate.serveFailError(err)
+	}
+
+	return resp, f.finalError(errGate)
+}
+
+type matchResult uint64
+
+func (n *matchResult) set(i int) {
+	*n |= 1 << uint(i)
+}
+
+func (n matchResult) get(i int) bool {
+	return n&(1<<uint(i)) != 0
+}
+
+func (n matchResult) or(o matchResult) matchResult {
+	return n | o
+}
+
+func (n matchResult) any() bool {
+	return n != 0
+}
+
+type matchInfo struct {
+	res matchResult
+	ttl uint32
+}
+
+func addMatch[T comparable](logger *zap.Logger, a map[T]matchInfo, v T, mi matchInfo) {
+	if prev, ok := a[v]; ok {
+		mi.res = mi.res.or(prev.res)
+	}
+	a[v] = mi
+
+	logger.Debug("added match", zap.Any("value", v), zap.Uint64("matchRes", uint64(mi.res)))
+}
+
+func (f *Filter) validateRequest(dnsMsg *dns.Msg) (types.RequestInfo, matchResult, error) {
+	if len(dnsMsg.Question) == 0 {
+		return types.RequestInfo{}, 0, fmt.Errorf("%w: no questions in request", errMalformed)
+	} else if dnsMsg.Response || len(dnsMsg.Answer) > 0 || len(dnsMsg.Ns) > 0 {
+		return types.RequestInfo{}, 0, fmt.Errorf("%w: response sent as request", errMalformed)
+	}
+	ri, err := types.NewRequestInfo(dnsMsg)
+	if err != nil {
+		return types.RequestInfo{}, 0, fmt.Errorf("%w: %w", errMalformed, err)
+	}
+
+	errGate := f.newErrorGate()
+	// drop DNS requests with more than one question; this is
+	// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
+	if len(dnsMsg.Question) > 1 {
+		if errGate.stop(fmt.Errorf("%d questions present in request, expected 1", len(dnsMsg.Question))) {
+			return ri, 0, errGate
+		}
+	}
+	if len(dnsMsg.Extra) > 0 {
+		if errGate.stop(errors.New("additional records present in request")) {
+			return ri, 0, errGate
+		}
+	}
+
+	if dnsMsg.Authoritative || dnsMsg.Truncated || dnsMsg.RecursionAvailable || dnsMsg.Zero {
+		if errGate.stop(errors.New("request contains flags only valid in a response")) {
+			return ri, 0, errGate
+		}
+	}
+	if dnsMsg.Rcode != 0 {
+		if errGate.stop(fmt.Errorf("request contains rcode %s", rcodeToString(dnsMsg.Rcode))) {
+			return ri, 0, errGate
+		}
+	}
+	if ri.Opcode != dns.OpcodeQuery {
+		if errGate.stop(fmt.Errorf("question opcode %s is not query", opcodeToString(ri.Opcode))) {
+			return ri, 0, errGate
+		}
+	}
+	if ri.Class != dns.ClassINET {
+		if errGate.stop(fmt.Errorf("question class %s is not inet", classToString(ri.Class))) {
+			return ri, 0, errGate
+		}
+	}
+
+	// check the RR type first so that in enforcing mode if a request
+	// has both a domain and RR type that are rejected the RR type is
+	// reported as that will be more useful
+	typeRes := f.rrTypeAllowed(ri.Type, matchAllSubfilters)
+	if !typeRes.any() {
+		if errGate.stop(fmt.Errorf("disallowed RR type %s for question", rrTypeToString(ri.Type))) {
+			return ri, 0, errGate
+		}
+	}
+
+	domainRes, err := f.domainAllowed(ri.Name, matchAllSubfilters)
+	if err != nil {
+		if errGate.stop(fmt.Errorf("validating domain name %q in question: %w", ri.Name, err)) {
+			return ri, 0, errGate
+		}
+	}
+	if !domainRes.any() && err == nil {
+		if errGate.stop(fmt.Errorf("domain name %q in question is not allowed", ri.Name)) {
+			return ri, 0, errGate
+		}
+	}
+
+	// if no subfilters both allow the RR type and domain report the
+	// RR type as the reason; also avoid reporting a rejected RR type
+	// twice in permissive mode
+	res := typeRes & domainRes
+	if !res.any() && typeRes.any() && domainRes.any() {
+		if errGate.stop(fmt.Errorf("disallowed RR type %s for question", rrTypeToString(ri.Type))) {
+			return ri, 0, errGate
+		}
+	}
+
+	return ri, res, errGate.result()
+}
+
+func randomizeRequest(ri *types.RequestInfo, req *dns.Msg, randomizeQCase bool) {
+	ri.OriginalID = req.ID
+	ri.ID = dns.ID()
+	req.ID = ri.ID
+
+	if !randomizeQCase {
+		return
+	}
+
+	ri.OriginalName = req.Question[0].Header().Name
+	ri.Name = dnsutil.Randomize(ri.Name)
+	req.Question[0].Header().Name = ri.Name
+}
+
+func restoreRequestResponse(ri types.RequestInfo, req, resp *dns.Msg, randomizeQCase bool) {
+	// restore the original ID and name so details in the logs are
+	// accurate to the original request
+	req.ID = ri.OriginalID
+	req.RecursionDesired = ri.RecursionDesired
+	if randomizeQCase {
+		// the request should be validated already so this is safe
+		req.Question[0].Header().Name = ri.OriginalName
+	}
+
+	if resp != nil {
+		resp.Data = resp.Data[:0]
+		// restore the ID and name originally in the request so clients
+		// can match the request to the response correctly
+		resp.ID = ri.OriginalID
+
+		// we force this flag to be set on requests but set it to what the
+		// client originally set on the response so it's what they expect
+		resp.RecursionDesired = ri.RecursionDesired
+
+		// the response may not be validated so check just in case
+		if !randomizeQCase || len(resp.Question) == 0 || resp.Question[0].Header() == nil {
 			return
-		case <-timer.C:
 		}
+		resp.Question[0].Header().Name = ri.OriginalName
 	}
 }
 
-func (f *filter) close() {
-	// if the filter has not been started yet, tell running goroutines
-	// to abort and finish
-	if !f.started {
-		if f.opts.DNSQueue.eitherSet() {
-			f.dnsReqSignaler.abort()
-		}
-		if f.opts.TrafficQueue.eitherSet() {
-			f.genericSignaler.abort()
-		}
-		if len(f.opts.CachedHostnames) > 0 {
-			f.cachingSignaler.abort()
-		}
-	}
+func prepareForwardRequest(req *dns.Msg, udp bool) error {
+	// set the DNSSEC flag to false so DNSSEC records won't be sent in
+	// a response which we will reject
+	req.Security = false
+	req.AuthenticatedData = false
+	req.CheckingDisabled = false
 
-	f.wg.Wait()
+	// always set recursion desired; the upstream should be a recursive
+	// resolver and it's one less bit for information to leak through
+	req.RecursionDesired = true
 
-	if f.dnsReqNF4 != nil {
-		f.dnsReqNF4.Close()
-	}
-	if f.dnsReqNF6 != nil {
-		f.dnsReqNF6.Close()
-	}
-	if f.genericNF4 != nil {
-		f.genericNF4.Close()
-	}
-	if f.genericNF6 != nil {
-		f.genericNF6.Close()
-	}
-
-	f.connections.Stop()
-	if f.allowedIPs != nil {
-		f.allowedIPs.Stop()
-	}
-	if f.additionalHostnames != nil {
-		f.additionalHostnames.Stop()
-	}
-}
-
-func newDNSRequestCallback(f *filter, ipv6 bool) nfqueue.HookFunc {
-	var queueNum uint16
-	if !ipv6 {
-		queueNum = f.opts.DNSQueue.IPv4
+	// EDNS is hop-by-hop, we don't want client's EDNS options passing
+	// through to the server as they could be used to leak information
+	// and they don't need to be passed through
+	req.Pseudo = req.Pseudo[:0]
+	req.CompactAnswers = false
+	req.Delegation = false
+	if udp {
+		// Clamp the message size to a reasonable value
+		req.UDPSize = min(max(req.UDPSize, dns.MinMsgSize), dns.DefaultMsgSize)
 	} else {
-		queueNum = f.opts.DNSQueue.IPv6
+		req.UDPSize = 0
 	}
 
-	logger := f.logger.With(zap.String("filter.type", "dns-req"))
-	logger = logger.With(zap.Uint16("queue.num", queueNum))
-	logger.Info("started nfqueue")
+	if err := req.Pack(); err != nil {
+		return fmt.Errorf("packing request: %w", err)
+	}
 
-	return func(attr nfqueue.Attribute) int {
-		// wait until the filter manager is setup to prevent race conditions
-		select {
-		case <-f.dnsReqSignaler.isReady():
-			// the filter manager has been stopped before it was started,
-			// return so the parent filter can finish cleaning up
-		case <-f.dnsReqSignaler.shouldAbort():
-			return 0
-		}
+	return nil
+}
 
-		var dnsReqNF enforcer
-		if !ipv6 {
-			dnsReqNF = f.dnsReqNF4
-		} else {
-			dnsReqNF = f.dnsReqNF6
-		}
+func (f *Filter) validateResponse(reqInfo types.RequestInfo, resp *dns.Msg, reqRes matchResult, udpUpstream bool) (map[netip.Addr]matchInfo, map[string]matchInfo, error) {
+	errGate := f.newErrorGate()
 
-		if attr.PacketID == nil {
-			logger.Warn("got packet with no packet ID")
-			return 0
+	// validate the response and compare it to the request
+	if err := f.compareReqResp(reqInfo, resp, udpUpstream); err != nil {
+		if errGate.stop(err) {
+			return nil, nil, errGate
 		}
-		if attr.CtInfo == nil {
-			logger.Warn("got packet with no connection state")
-			return 0
-		}
-		if attr.Payload == nil {
-			logger.Warn("got packet with no payload")
-			return 0
-		}
+	}
 
-		// verify DNS request is from a new or established connection
-		if *attr.CtInfo != stateNew && !connIsEstablished(*attr.CtInfo) {
-			logger.Warn("dropping DNS request with unknown state", zap.Uint32("conn.state", *attr.CtInfo))
+	// allow DNS response if there are no answers or the response code
+	// isn't success; in this case the answers will be stripped so we
+	// don't need to validate them
+	if len(resp.Answer) == 0 || resp.Rcode != dns.RcodeSuccess {
+		return nil, nil, errGate.result()
+	}
 
-			if err := dnsReqNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-				logger.Error("error setting verdict", zap.String("error", err.Error()))
+	// validate all DNS answer owner names before adding any
+	// IPs or domains any allowed lists
+	ipsToAllow, targetsToAllow, err := f.validateAnswers(reqInfo, resp, reqRes)
+	if err != nil {
+		if errGate.stop(err) {
+			return nil, nil, errGate
+		}
+	}
+
+	return ipsToAllow, targetsToAllow, errGate.result()
+}
+
+func (f *Filter) compareReqResp(reqInfo types.RequestInfo, resp *dns.Msg, udpUpstream bool) error {
+	if len(resp.Question) == 0 {
+		return fmt.Errorf("%w: no questions in response", errMalformed)
+	}
+	// the message does not present as a response, if we send it to the
+	// client they will likely reject it
+	if !resp.Response {
+		return fmt.Errorf("%w: request sent as response", errMalformed)
+	}
+	// upstream miekg/dns sometimes packs multiple questions incorrectly
+	// and we want to reject this anyway to just return errMalformed to
+	// avoid getting the response packed and sent back to the client
+	if len(resp.Question) > 1 {
+		// drop DNS responses with more than one question; this is
+		// disallowed by RFC 9619: https://www.rfc-editor.org/info/rfc9619/#name-security-considerations
+		return fmt.Errorf("%w: %d questions in response, expected 1", errMalformed, len(resp.Question))
+	}
+
+	if reqInfo.ID != resp.ID {
+		return errors.New("request and response IDs do not match")
+	}
+
+	// the response question should match the request's question
+	respQ := resp.Question[0]
+	respQHdr := respQ.Header()
+	if respQHdr == nil {
+		return fmt.Errorf("%w: response question header is nil", errMalformed)
+	}
+	qType := dns.RRToType(respQ)
+
+	if reqInfo.Type != qType {
+		return fmt.Errorf("request and response question types do not match: %s != %s", rrTypeToString(reqInfo.Type), rrTypeToString(qType))
+	} else if reqInfo.Opcode != resp.Opcode {
+		return fmt.Errorf("request and response question opcodes do not match: %s != %s", opcodeToString(reqInfo.Opcode), opcodeToString(resp.Opcode))
+	} else if reqInfo.Class != respQHdr.Class {
+		return fmt.Errorf("request and response question classes do not match: %s != %s", classToString(reqInfo.Class), classToString(respQHdr.Class))
+	}
+
+	// if we sent the response upstream over UDP the case was randomized
+	// in the question name and we want to match exactly; otherwise the
+	// case must be matched case insensitively
+	if udpUpstream && reqInfo.Name != respQHdr.Name {
+		return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
+	} else if !strings.EqualFold(reqInfo.Name, respQHdr.Name) {
+		return fmt.Errorf("request and response question names do not match: %s != %s", reqInfo.Name, respQHdr.Name)
+	}
+
+	return nil
+}
+
+func (f *Filter) validateAnswers(ri types.RequestInfo, resp *dns.Msg, reqRes matchResult) (ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, _ error) {
+	if assert.Enabled && !f.permissiveMode && !reqRes.any() {
+		panic("request was rejected but response was validated in enforcing mode")
+	}
+
+	errGate := f.newErrorGate()
+	ipsToAllow = make(map[netip.Addr]matchInfo)
+	targetsToAllow = make(map[string]matchInfo)
+
+	// in permissive mode responses are usually rejected due to their
+	// requests being rejected first, logging both would be noise; only
+	// log responses that no subfilter would allow on its own
+	reqAllowed := !f.permissiveMode || reqRes.any()
+	for _, a := range resp.Answer {
+		h := a.Header()
+		if h == nil {
+			errGate.add(fmt.Errorf("%w: answer header is nil", errMalformed))
+			return ipsToAllow, targetsToAllow, errGate
+		}
+		f.logger.Debug("handling answer", zap.String("name", h.Name))
+
+		if h.Class != ri.Class {
+			if errGate.stop(fmt.Errorf("answer RR class does not match request class: %s != %s", classToString(h.Class), classToString(ri.Class))) {
+				return ipsToAllow, targetsToAllow, errGate
 			}
-			return 0
 		}
 
-		dns, connID, err := parseDNSPacket(*attr.Payload, ipv6, false)
+		ansRRType := dns.RRToType(a)
+		if ansRRType != ri.Type && ansRRType != dns.TypeCNAME {
+			if errGate.stop(fmt.Errorf("answer RR type does not match request type: %s != %s", rrTypeToString(ansRRType), rrTypeToString(ri.Type))) {
+				return ipsToAllow, targetsToAllow, errGate
+			}
+		}
+
+		ansRes := f.rrTypeAllowed(ansRRType, reqRes)
+		if !ansRes.any() && (reqAllowed || !f.rrTypeAllowed(ansRRType, matchAllSubfilters).any()) {
+			if errGate.stop(fmt.Errorf("disallowed RR type %s for answer", rrTypeToString(ansRRType))) {
+				return ipsToAllow, targetsToAllow, errGate
+			}
+		}
+
+		ownerName := PrepareDomainName(h.Name)
+		ownerRes, err := f.domainAllowed(ownerName, ansRes)
 		if err != nil {
-			logger.Error("error parsing DNS packet", zap.NamedError("error", err))
-			return 0
-		}
-		logger := logger.With(zap.Stringer("conn.id", connID))
-
-		// drop DNS replies, they shouldn't be going to this filter
-		if dns.QR || dns.ANCount > 0 {
-			logger.Warn("dropping DNS reply sent to DNS request filter", dnsFields(dns, f.fullDNSLogging)...)
-			if err := dnsReqNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-				logger.Error("error setting verdict", zap.String("error", err.Error()))
+			if errGate.stop(fmt.Errorf("validating owner domain name %q in answer of RR type %s: %w", h.Name, rrTypeToString(ansRRType), err)) {
+				return ipsToAllow, targetsToAllow, errGate
 			}
-			return 0
 		}
-
-		// validate DNS request questions are for allowed
-		// hostnames, drop them otherwise
-		if !f.opts.AllowAllHostnames && !f.validateDNSQuestions(dns) {
-			logger.Warn("dropping DNS request", dnsFields(dns, f.fullDNSLogging)...)
-			if err := dnsReqNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-				logger.Error("error setting verdict", zap.NamedError("error", err))
+		// if the owner name is a target from a previously allowed RR
+		// it's safe to allow it
+		if mi, ok := targetsToAllow[ownerName]; ok {
+			ownerRes = ownerRes.or(mi.res & ansRes)
+			f.logger.Debug("using match result for allowed target", zap.String("name", h.Name), zap.Uint64("matchRes", uint64(ownerRes)))
+		}
+		if !ownerRes.any() && err == nil && (reqAllowed || !f.nameAllowedByAny(ownerName)) {
+			if errGate.stop(fmt.Errorf("owner domain name %q in answer of RR type %s is not allowed", h.Name, rrTypeToString(ansRRType))) {
+				return ipsToAllow, targetsToAllow, errGate
 			}
-			return 0
 		}
 
-		logger.Info("allowing DNS request", dnsFields(dns, f.fullDNSLogging)...)
-
-		logger.Debug("adding connection")
-		f.connections.AddEntry(connID, dnsQueryTimeout)
-
-		if err := dnsReqNF.SetVerdict(*attr.PacketID, nfqueue.NfAccept); err != nil {
-			logger.Error("error setting verdict", zap.NamedError("error", err))
-			logger.Debug("removing connection")
-			f.connections.RemoveEntry(connID)
-		}
-
-		return 0
-	}
-}
-
-func connIsEstablished(state uint32) bool {
-	return state == stateEstablished || state == stateRelated || state == stateIsReply || state == stateRelatedReply
-}
-
-func parseDNSPacket(packet []byte, ipv6, inbound bool) (*layers.DNS, connectionID, error) {
-	var (
-		ip4     layers.IPv4
-		ip6     layers.IPv6
-		udp     layers.UDP
-		tcp     layers.TCP
-		dns     layers.DNS
-		parser  *gopacket.DecodingLayerParser
-		decoded = make([]gopacket.LayerType, 0, 3)
-	)
-
-	// parse DNS packet
-	if !ipv6 {
-		parser = gopacket.NewDecodingLayerParser(layers.LayerTypeIPv4, &ip4, &udp, &tcp, &dns)
-	} else {
-		parser = gopacket.NewDecodingLayerParser(layers.LayerTypeIPv6, &ip6, &udp, &tcp, &dns)
-	}
-
-	if err := parser.DecodeLayers(packet, &decoded); err != nil {
-		return nil, connectionID{}, err
-	}
-	if len(decoded) != 3 {
-		return nil, connectionID{}, fmt.Errorf("%d layers were parsed, expecting 3", len(decoded))
-	}
-
-	// build connection ID so dns requests/responses can be correlated
-	var (
-		isUDP            bool
-		src, dst         netip.Addr
-		srcPort, dstPort uint16
-		srcOK, dstOK     bool
-	)
-
-	if decoded[0] == layers.LayerTypeIPv4 {
-		src, srcOK = netip.AddrFromSlice(ip4.SrcIP)
-		dst, dstOK = netip.AddrFromSlice(ip4.DstIP)
-	} else if decoded[0] == layers.LayerTypeIPv6 {
-		src, srcOK = netip.AddrFromSlice(ip6.SrcIP)
-		dst, dstOK = netip.AddrFromSlice(ip6.DstIP)
-	}
-	if !srcOK || !dstOK {
-		return nil, connectionID{}, errors.New("error converting IPs")
-	}
-
-	if decoded[1] == layers.LayerTypeUDP {
-		isUDP = true
-		srcPort = uint16(udp.SrcPort)
-		dstPort = uint16(udp.DstPort)
-	} else {
-		isUDP = false
-		srcPort = uint16(tcp.SrcPort)
-		dstPort = uint16(tcp.DstPort)
-	}
-
-	connID := connectionID{
-		isUDP: isUDP,
-	}
-	if inbound {
-		connID.src = netip.AddrPortFrom(dst, dstPort)
-		connID.dst = netip.AddrPortFrom(src, srcPort)
-	} else {
-		connID.src = netip.AddrPortFrom(src, srcPort)
-		connID.dst = netip.AddrPortFrom(dst, dstPort)
-	}
-
-	return &dns, connID, nil
-}
-
-func (f *filter) validateDNSQuestions(dns *layers.DNS) bool {
-	if dns.QDCount == 0 {
-		// drop DNS requests with no questions; this probably
-		// doesn't happen in practice but doesn't hurt to
-		// handle this case
-		return false
-	}
-
-	for i := range dns.Questions {
-		// bail out if any of the questions don't contain an allowed
-		// hostname
-		qName := string(dns.Questions[i].Name)
-		if !f.hostnameAllowed(qName) {
-			return false
-		}
-	}
-
-	return true
-}
-
-func (f *filter) hostnameAllowed(hostname string) bool {
-	for j := range f.opts.AllowedHostnames {
-		if hostname == f.opts.AllowedHostnames[j] || strings.HasSuffix(hostname, "."+f.opts.AllowedHostnames[j]) {
-			return true
-		}
-	}
-
-	// the self-filter doesn't have a nfqueue for generic traffic, and
-	// therefore won't have a cache for additional hostnames
-	if f.isSelfFilter {
-		return false
-	}
-
-	return f.additionalHostnames.EntryExists(hostname)
-}
-
-func newDNSResponseCallback(f *FilterManager, ipv6 bool) nfqueue.HookFunc {
-	var queueNum uint16
-	if !ipv6 {
-		queueNum = f.queueNum4
-	} else {
-		queueNum = f.queueNum6
-	}
-
-	logger := f.logger.With(zap.String("filter.type", "dns-resp"))
-	logger = logger.With(zap.Uint16("queue.num", queueNum))
-	logger.Info("started nfqueue")
-
-	return func(attr nfqueue.Attribute) int {
-		// wait until the filter manager is setup to prevent race conditions
-		select {
-		case <-f.signaler.isReady():
-		case <-f.signaler.shouldAbort():
-			// the filter manager has been stopped before it was started,
-			// return so the parent filter can finish cleaning up
-			return 0
-		}
-
-		var dnsRespNF enforcer
-		if !ipv6 {
-			dnsRespNF = f.dnsRespNF4
-		} else {
-			dnsRespNF = f.dnsRespNF6
-		}
-
-		if attr.PacketID == nil {
-			logger.Warn("got packet with no packet ID")
-			return 0
-		}
-		if attr.CtInfo == nil {
-			logger.Warn("got packet with no connection state")
-			return 0
-		}
-		if attr.Payload == nil {
-			logger.Warn("got packet with no payload")
-			return 0
-		}
-
-		// since DNS requests are filtered above, we only process
-		// DNS responses of established packets to make sure a
-		// local attacker can't connect to disallowed IPs by
-		// sending a DNS response with an attacker specified IP
-		// as an answer, thereby allowing that IP
-		if !connIsEstablished(*attr.CtInfo) {
-			logger.Warn("dropping DNS response with that is not from an established connection", zap.Uint32("conn.state", *attr.CtInfo))
-
-			if err := dnsRespNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-				logger.Error("error setting verdict", zap.NamedError("error", err))
+		// ensure all target answers are allowed
+		var emptyTarget bool
+		var validateOnly bool
+		var target string
+		switch answer := a.(type) {
+		case *dns.A:
+			emptyTarget = true
+			if !answer.Addr.IsValid() {
+				errGate.add(fmt.Errorf("%w: IP address in A answer is invalid", errMalformed))
+				return ipsToAllow, targetsToAllow, errGate
 			}
-			return 0
+			if !answer.Addr.Is4() {
+				errGate.add(fmt.Errorf("%w: IP address %s in A answer is not an IPv4 address", errMalformed, answer.Addr))
+				return ipsToAllow, targetsToAllow, errGate
+			}
+			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
+				if errGate.stop(fmt.Errorf("IP address in A answer: %w", err)) {
+					return ipsToAllow, targetsToAllow, errGate
+				}
+			}
+			addMatch(f.logger, ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
+		case *dns.AAAA:
+			emptyTarget = true
+			if !answer.Addr.IsValid() {
+				errGate.add(fmt.Errorf("%w: IP address in AAAA answer is invalid", errMalformed))
+				return ipsToAllow, targetsToAllow, errGate
+			}
+			if !answer.Addr.Is6() {
+				errGate.add(fmt.Errorf("%w: IP address %s in AAAA answer is not an IPv6 address", errMalformed, answer.Addr))
+				return ipsToAllow, targetsToAllow, errGate
+			}
+			if answer.Addr.Is4In6() {
+				if errGate.stop(fmt.Errorf("IP address %s in AAAA answer is an IPv4-mapped IPv6 address", answer.Addr)) {
+					return ipsToAllow, targetsToAllow, errGate
+				}
+			}
+			if err := f.addrChecker.SafeAddr(answer.Addr); err != nil {
+				if errGate.stop(fmt.Errorf("IP address in AAAA answer: %w", err)) {
+					return ipsToAllow, targetsToAllow, errGate
+				}
+			}
+			addMatch(f.logger, ipsToAllow, answer.Addr, matchInfo{ownerRes, f.clampTTL(answer.Hdr.TTL)})
+		case *dns.CNAME:
+			target = answer.Target
+		case *dns.SRV:
+			target = answer.Target
+		case *dns.HTTPS:
+			stripSVCB(&answer.SVCB)
+			target = answer.Target
+		case *dns.SVCB:
+			stripSVCB(answer)
+			target = answer.Target
+		case *dns.MX:
+			target = answer.Mx
+		case *dns.NS:
+			target = answer.Ns
+			// don't add nameservers as allowed targets to query
+			validateOnly = true
+		case *dns.SOA:
+			if err := f.handleSOA(answer, ri.Name, false); err != nil {
+				if errGate.stop(err) {
+					return ipsToAllow, targetsToAllow, errGate
+				}
+			}
+			emptyTarget = true
+		default:
+			// allowed RR type that we don't have any specific
+			// checks for
+			emptyTarget = true
 		}
 
-		dns, connID, err := parseDNSPacket(*attr.Payload, ipv6, true)
+		// clamp the TTL first so all answers have a TTL in the
+		// configured range
+		ttl := f.clampTTL(h.TTL)
+		h.TTL = ttl
+
+		if emptyTarget || target == "." {
+			continue
+		}
+
+		// restrict the subfilters that can match the target to what
+		// matched the owner name
+		targetRes, err := f.targetAllowed(target, ownerRes)
 		if err != nil {
-			logger.Error("error parsing DNS packet", zap.NamedError("error", err))
-			return 0
+			if errGate.stop(fmt.Errorf("validating target domain name %q in answer of RR type %s: %w", target, rrTypeToString(ansRRType), err)) {
+				return ipsToAllow, targetsToAllow, errGate
+			}
 		}
-		logger := logger.With(zap.Stringer("conn.id", connID))
+		if !targetRes.any() && err == nil && (reqAllowed || !f.nameAllowedByAny(target)) {
+			if errGate.stop(fmt.Errorf("target domain name %q in answer is not allowed", target)) {
+				return ipsToAllow, targetsToAllow, errGate
+			}
+		}
+		if !validateOnly {
+			addMatch(f.logger, targetsToAllow, PrepareDomainName(target), matchInfo{targetRes, ttl})
+		}
+	}
 
-		var connFilter *filter
-		for _, filter := range f.filters {
-			if filter.connections.EntryExists(connID) {
-				connFilter = filter
+	return ipsToAllow, targetsToAllow, errGate.result()
+}
+
+func (f *Filter) nameAllowedByAny(name string) bool {
+	res, err := f.domainNameAllowed(name, matchAllSubfilters, true)
+	return err == nil && res.any()
+}
+
+func (f *Filter) rrTypeAllowed(rrType uint16, restrictRes matchResult) matchResult {
+	var res matchResult
+	for i, sf := range f.subFilters {
+		if restrictRes.get(i) && slices.Contains(sf.opts.allowedRRTypes, rrType) {
+			res.set(i)
+		}
+	}
+
+	return res
+}
+
+// domainAllowed checks if a domain name from a question or an owner
+// name from an answer is allowed by the filter.
+func (f *Filter) domainAllowed(domain string, restrictRes matchResult) (matchResult, error) {
+	return f.domainNameAllowed(domain, restrictRes, false)
+}
+
+// targetAllowed checks if a domain name from specific answer RRs that
+// specify targets is allowed by the filter.
+func (f *Filter) targetAllowed(target string, restrictRes matchResult) (matchResult, error) {
+	// allow root labels, they're used in HTTPS and other RRs and are
+	// harmless to allow
+	if target == "." {
+		return restrictRes, nil
+	}
+
+	return f.domainNameAllowed(target, restrictRes, true)
+}
+
+func (f *Filter) domainNameAllowed(domain string, restrictRes matchResult, isTarget bool) (matchResult, error) {
+	lowerDomain := PrepareDomainName(domain)
+	err := ValidDomainName(lowerDomain)
+	if err != nil {
+		return 0, err
+	}
+
+	f.logger.Debug("checking if domain is allowed", zap.String("domain", lowerDomain))
+
+	res := f.matchName(lowerDomain, restrictRes, 0, false)
+	// if the domain name is a target, check if it's allowed by any of
+	// the allowed targets matchers or if already exists as an
+	// additional allowed domain; we don't need to check if every
+	// subfilter has matched against the domain name already
+	if isTarget && restrictRes != res {
+		// only check against subfilters who haven't matched the domain
+		// already
+		res = f.matchName(lowerDomain, restrictRes&^res, res, true)
+	}
+
+	return res, nil
+}
+
+func (f *Filter) matchName(name string, restrictRes, res matchResult, target bool) matchResult {
+	for i, sf := range f.subFilters {
+		if !restrictRes.get(i) {
+			continue
+		}
+
+		if sf.opts.AllowAllDomains || (!target && sf.allowedTargets.Exists(name)) {
+			res.set(i)
+			continue
+		}
+
+		matchers := sf.opts.allowedDomainMatchers
+		if target {
+			matchers = sf.opts.allowedTargetMatchers
+		}
+		for _, matcher := range matchers {
+			if matcher.Match(name) {
+				res.set(i)
 				break
 			}
 		}
-		if connFilter == nil {
-			logger.Warn("dropping DNS response from unknown connection", dnsFields(dns, f.fullDNSLogging)...)
-
-			if err := dnsRespNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-				logger.Error("error setting verdict", zap.NamedError("error", err))
-			}
-			return 0
-		}
-		logger.Debug("removing connection")
-		connFilter.connections.RemoveEntry(connID)
-
-		logger = logger.With(zap.String("dns-req.filter.name", connFilter.opts.Name))
-		// allow and don't process the DNS response if all hostnames
-		// are allowed
-		if !connFilter.opts.AllowAllHostnames {
-			// validate DNS response questions are for allowed
-			// hostnames, drop them otherwise; responses for disallowed
-			// hostnames should never happen in theory, because we
-			// block requests for disallowed hostnames but it doesn't
-			// hurt to check
-			if !connFilter.validateDNSQuestions(dns) {
-				logger.Info("dropping DNS reply", dnsFields(dns, f.fullDNSLogging)...)
-				if err := dnsRespNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-					logger.Error("error setting verdict", zap.NamedError("error", err))
-				}
-				return 0
-			}
-
-			// don't process the DNS response if the filter it came
-			// from is the self filter
-			if !connFilter.isSelfFilter && dns.ANCount > 0 {
-				ttl := connFilter.opts.AllowAnswersFor
-				for _, answer := range dns.Answers {
-					aName := string(answer.Name)
-					if !connFilter.hostnameAllowed(aName) {
-						logger.Info("dropping DNS reply", zap.ByteString("answer", answer.Name))
-						if err := dnsRespNF.SetVerdict(*attr.PacketID, nfqueue.NfDrop); err != nil {
-							logger.Error("error setting verdict", zap.NamedError("error", err))
-						}
-						return 0
-					}
-
-					switch answer.Type {
-					case layers.DNSTypeA, layers.DNSTypeAAAA:
-						// temporarily add A and AAAA answers to allowed IP list
-						ip, ok := netip.AddrFromSlice(answer.IP)
-						if !ok {
-							logger.Error("error converting IP", zap.Stringer("answer.ip", answer.IP))
-							continue
-						}
-
-						connFilter.allowedIPs.AddEntry(ip, ttl)
-						// If the IP address is an IPv4-mapped IPv6 address,
-						// add the unwrapped IPv4 address too. That is what
-						// will most likely be used.
-						if ip.Is4In6() {
-							connFilter.allowedIPs.AddEntry(ip.Unmap(), ttl)
-						}
-					case layers.DNSTypeCNAME, layers.DNSTypeSRV, layers.DNSTypeMX, layers.DNSTypeNS:
-						// temporarily add CNAME, SRV, MX, and NS answers to allowed
-						// hostnames list
-						var name []byte
-						switch answer.Type {
-						case layers.DNSTypeCNAME:
-							name = answer.CNAME
-						case layers.DNSTypeSRV:
-							name = answer.SRV.Name
-						case layers.DNSTypeMX:
-							name = answer.MX.Name
-						case layers.DNSTypeNS:
-							name = answer.NS
-						}
-
-						connFilter.additionalHostnames.AddEntry(string(name), ttl)
-					default:
-						// don't need to specifically handle other answer
-						// types, the packet will be allowed so whoever
-						// made the DNS request will see this answer
-					}
-				}
-			}
-		}
-
-		logger.Info("allowing DNS reply", dnsFields(dns, f.fullDNSLogging)...)
-		if err := dnsRespNF.SetVerdict(*attr.PacketID, nfqueue.NfAccept); err != nil {
-			logger.Error("error setting verdict", zap.NamedError("error", err))
-		}
-
-		return 0
 	}
+
+	return res
 }
 
-func newGenericCallback(ctx context.Context, f *filter, ipv6 bool) nfqueue.HookFunc {
-	var queueNum uint16
-	if !ipv6 {
-		queueNum = f.opts.TrafficQueue.IPv4
-	} else {
-		queueNum = f.opts.TrafficQueue.IPv6
-	}
-
-	logger := f.logger.With(zap.String("filter.type", "traffic"))
-	logger = logger.With(zap.Uint16("queue.num", queueNum))
-	logger.Info("started nfqueue")
-
-	return func(attr nfqueue.Attribute) int {
-		// wait until the filter manager is setup to prevent race conditions
-		select {
-		case <-f.genericSignaler.isReady():
-		case <-f.genericSignaler.shouldAbort():
-			// the filter manager has been stopped before it was started,
-			// return so the parent filter can finish cleaning up
-			return 0
-		}
-
-		var genericNF enforcer
-		if !ipv6 {
-			genericNF = f.genericNF4
-		} else {
-			genericNF = f.genericNF6
-		}
-
-		if attr.PacketID == nil {
-			logger.Warn("got packet with no packet ID")
-			return 0
-		}
-		if attr.Payload == nil {
-			logger.Warn("got packet with no payload")
-			return 0
-		}
-
-		var (
-			ip4     layers.IPv4
-			ip6     layers.IPv6
-			parser  *gopacket.DecodingLayerParser
-			decoded = make([]gopacket.LayerType, 1)
-		)
-
-		// parse packet
-		if !ipv6 {
-			parser = gopacket.NewDecodingLayerParser(layers.LayerTypeIPv4)
-			parser.IgnoreUnsupported = true
-			parser.SetDecodingLayerContainer(gopacket.DecodingLayerArray(nil))
-			parser.AddDecodingLayer(&ip4)
-		} else {
-			parser = gopacket.NewDecodingLayerParser(layers.LayerTypeIPv6)
-			parser.IgnoreUnsupported = true
-			parser.SetDecodingLayerContainer(gopacket.DecodingLayerArray(nil))
-			parser.AddDecodingLayer(&ip6)
-		}
-
-		if err := parser.DecodeLayers(*attr.Payload, &decoded); err != nil {
-			logger.Error("error parsing packet", zap.NamedError("error", err))
-			return 0
-		}
-
-		// get source and destination IP
-		var (
-			src, dst     netip.Addr
-			srcOK, dstOK bool
-		)
-		if decoded[0] == layers.LayerTypeIPv4 {
-			src, srcOK = netip.AddrFromSlice(ip4.SrcIP)
-			dst, dstOK = netip.AddrFromSlice(ip4.DstIP)
-			if !srcOK || !dstOK {
-				logger.Error("error converting IPs", zap.Stringer("conn.src", ip4.SrcIP), zap.Stringer("conn.dst", ip4.DstIP))
-				return 0
-			}
-		} else if decoded[0] == layers.LayerTypeIPv6 {
-			src, srcOK = netip.AddrFromSlice(ip6.SrcIP)
-			dst, dstOK = netip.AddrFromSlice(ip6.DstIP)
-			if !srcOK || !dstOK {
-				logger.Error("error converting IPs", zap.Stringer("conn.src", ip6.SrcIP), zap.Stringer("conn.dst", ip6.DstIP))
-				return 0
-			}
-		}
-
-		// validate that either the source or destination IP is allowed
-		var verdict int
-		allowed, err := f.validateIPs(ctx, logger, src, dst)
-		if err != nil {
-			logger.Error("error validating IPs", zap.Stringer("conn.src", src), zap.Stringer("conn.dst", dst), zap.NamedError("error", err))
-			verdict = nfqueue.NfDrop
-		} else {
-			if allowed {
-				logger.Info("allowing packet", zap.Stringer("conn.src", src), zap.Stringer("conn.dst", dst))
-				verdict = nfqueue.NfAccept
-			} else {
-				logger.Info("dropping packet", zap.Stringer("conn.src", src), zap.Stringer("conn.dst", dst))
-				verdict = nfqueue.NfDrop
-			}
-		}
-
-		if err := genericNF.SetVerdict(*attr.PacketID, verdict); err != nil {
-			logger.Error("error setting verdict", zap.NamedError("error", err))
-		}
-
-		return 0
-	}
+func (f *Filter) clampTTL(secs uint32) uint32 {
+	return min(max(secs, f.minTTLSecs), f.maxTTLSecs)
 }
 
-func (f *filter) validateIPs(ctx context.Context, logger *zap.Logger, src, dst netip.Addr) (bool, error) {
-	// check if the destination IP is allowed first, as most likely
-	// we are validating an outbound connection
-	if f.allowedIPs.EntryExists(dst) {
-		return true, nil
+// handleAnswers allows IPs and domains in answers of a DNS response;
+// this should not be called until the DNS response is fully validated.
+// TODO: add matched domains in comments
+func (f *Filter) handleAnswers(ipsToAllow map[netip.Addr]matchInfo, targetsToAllow map[string]matchInfo, reqRes matchResult) error {
+	if len(ipsToAllow) == 0 {
+		f.addAllowedTargets(targetsToAllow)
+		return nil
 	}
 
-	// check if source IP is allowed; if reverse IP lookups are
-	// disabled or the IP is allowed return early
-	allowed := f.allowedIPs.EntryExists(src)
-	if !f.opts.LookupUnknownIPs || allowed {
-		return allowed, nil
-	}
-
-	// preform reverse IP lookups on the destination and then source
-	// IPs only if the IPs are not private
-	if !dst.IsPrivate() {
-		allowed, err := f.lookupAndValidateIP(ctx, logger, dst)
-		if err != nil {
-			return false, err
-		}
-		if allowed {
-			return true, nil
-		}
-	}
-
-	if !src.IsPrivate() {
-		return f.lookupAndValidateIP(ctx, logger, src)
-	}
-
-	return false, nil
-}
-
-func (f *filter) lookupAndValidateIP(ctx context.Context, logger *zap.Logger, ip netip.Addr) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
-	defer cancel()
-
-	logger.Info("preforming reverse IP lookup", zap.Stringer("ip", ip))
-	names, err := f.res.LookupAddr(ctx, ip.String())
+	batch, err := f.enforcer.Begin()
 	if err != nil {
-		// don't return error if IP simply couldn't be found
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return false, nil
-		}
-		return false, err
+		return err
 	}
 
-	ttl := f.opts.AllowAnswersFor
-	for i := range names {
-		// remove trailing dot if necessary before searching through
-		// allowed hostnames
-		if names[i][len(names[i])-1] == '.' {
-			names[i] = names[i][:len(names[i])-1]
+	for i, sf := range f.subFilters {
+		// avoid allocating the map if the subfilter didn't match the
+		// request question name; allow every IP in permissive mode
+		if !f.permissiveMode && !reqRes.get(i) {
+			continue
 		}
 
-		if f.hostnameAllowed(names[i]) {
-			logger.Info("allowing IP after reverse lookup", zap.Stringer("ip", ip))
-			f.allowedIPs.AddEntry(ip, ttl)
-			return true, nil
+		ips := make(map[netip.Addr]uint32)
+		for ip, mi := range ipsToAllow {
+			if !f.permissiveMode && !mi.res.get(i) {
+				continue
+			}
+			ips[ip] = mi.ttl
+		}
+		if len(ips) == 0 {
+			continue
+		}
+
+		if err := batch.Allow(sf.subEnforcer, ips); err != nil {
+			return err
 		}
 	}
+	if err := batch.Commit(); err != nil {
+		return err
+	}
 
-	return false, nil
+	f.addAllowedTargets(targetsToAllow)
+
+	return nil
 }
 
-func newErrorCallback(logger *zap.Logger) nfqueue.ErrorFunc {
-	return func(err error) int {
-		// skip noisy errors that aren't important when exiting
-		var nerr *netlink.OpError
-		if errors.As(err, &nerr) {
-			if strings.Contains(err.Error(), "i/o timeout") ||
-				strings.Contains(err.Error(), "use of closed file") {
-				return 0
+func (f *Filter) addAllowedTargets(allowedTargets map[string]matchInfo) {
+	for i, sf := range f.subFilters {
+		for target, mi := range allowedTargets {
+			// don't handle targets in permissive mode any differently,
+			// IPs are always allowed because they affect traffic
+			// enforcement but all domains are allowed in permissive
+			/// mode anyway
+			if !mi.res.get(i) {
+				continue
 			}
+
+			sf.allowedTargets.Add(target, time.Duration(mi.ttl)*time.Second)
+		}
+	}
+}
+
+func (f *Filter) prepareResponse(reqInfo types.RequestInfo, req, resp *dns.Msg, isUDP bool) error {
+	f.deepStripResponse(reqInfo, resp)
+
+	// always set recursion available; the upstream should be a
+	// recursive resolver
+	resp.RecursionAvailable = true
+
+	// pack the response so we can check early if is't malformed in a
+	// non-obvious way
+	if isUDP {
+		if err := resp.Pack(); err != nil {
+			return fmt.Errorf("packing response: %w", err)
 		}
 
-		logger.Error("netlink error", zap.NamedError("error", err))
-
-		return 0
+		// truncate the response if needed; this shouldn't happen when we're
+		// serving DNS over UDP as the resolver should handle truncation
+		// correctly, but always check just in case
+		maxSize := cmp.Or(req.UDPSize, dns.MinMsgSize)
+		if len(resp.Data) > int(maxSize) {
+			dnsutil.Truncate(resp)
+			if err := resp.Pack(); err != nil {
+				return fmt.Errorf("packing response: %w", err)
+			}
+		}
+	} else if err := resp.Pack(); err != nil {
+		return fmt.Errorf("packing response: %w", err)
 	}
+
+	return nil
+}
+
+func stripResponse(resp *dns.Msg) {
+	// strip additional records, they aren't required and could be used
+	// as a covert channel
+	resp.Extra = resp.Extra[:0]
+	resp.Pseudo = resp.Pseudo[:0]
+	resp.Security = false
+	resp.CompactAnswers = false
+	resp.Delegation = false
+
+	// we are a forwarding resolver so this should never be set
+	resp.Authoritative = false
+	// clear these flags we clear on requests as well to match
+	resp.Zero = false
+	resp.AuthenticatedData = false
+	resp.CheckingDisabled = false
+}
+
+func (f *Filter) deepStripResponse(ri types.RequestInfo, resp *dns.Msg) {
+	stripResponse(resp)
+
+	if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 {
+		// if the response is successful no authority records are
+		// required so strip it as well
+		resp.Ns = resp.Ns[:0]
+		return
+	} else {
+		// if the response does not have a success rcode, strip answers that
+		// the client doesn't need to know about; a response with a non
+		// success rcode and answers is legal, for instance a CNAME chain
+		// ending with a dead target should return NXDOMAIN
+		resp.Answer = resp.Answer[:0]
+	}
+	// a successful response with no answers, or an unsuccessful
+	// response; either way authority records are needed, but
+	// should be stripped
+	if len(resp.Ns) == 0 {
+		return
+	}
+
+	qname := resp.Question[0].Header().Name
+	strippedNS := make([]dns.RR, 0, len(resp.Ns))
+	for _, rr := range resp.Ns {
+		// skip any non-SOA records, SOA records that have a different
+		// class than the request
+		soa, ok := rr.(*dns.SOA)
+		if !ok || soa.Hdr.Class != ri.Class {
+			continue
+		}
+		// skip SOA records that aren't an ancestor of the request's
+		// question name
+		if err := f.handleSOA(soa, qname, true); err != nil {
+			continue
+		}
+
+		strippedNS = append(strippedNS, soa)
+	}
+	resp.Ns = slices.Clip(strippedNS)
+}
+
+// handleSOA checks that the owner name is below the question name,
+// clamps TTLs, and optionally strips other fields.
+func (f *Filter) handleSOA(s *dns.SOA, qname string, strip bool) error {
+	if !dnsutil.IsBelow(s.Hdr.Name, qname) {
+		return fmt.Errorf("SOA owner name %q is not below %q question name", s.Hdr.Name, qname)
+	}
+
+	s.Hdr.TTL = f.clampTTL(s.Hdr.TTL)
+	s.Minttl = f.clampTTL(s.Minttl)
+
+	if !strip {
+		// a mname of '.' is legal and should be allowed
+		if s.Ns != "." {
+			if err := ValidDomainName(s.Ns); err != nil {
+				return fmt.Errorf("validating SOA MNAME domain name %q: %w", s.Ns, err)
+			}
+		}
+		return nil
+	}
+
+	// zero out the SOA fields that should not be required for
+	// normal usage; they can be used as a covert channel as well
+	s.Ns = "."
+	s.Mbox = "."
+	s.Serial = 0
+	s.Refresh = 0
+	s.Retry = 0
+	s.Expire = 0
+
+	return nil
+}
+
+// stripSVCB removes all IP hints from a SVCB record. We don't validate
+// or allow IP hints so it can only be a source of confusion for clients.
+func stripSVCB(s *dns.SVCB) {
+	pairs := make([]svcb.Pair, 0, len(s.Value))
+	for _, pair := range s.Value {
+		switch svcb.PairToKey(pair) {
+		case svcb.KeyIPv4Hint:
+		case svcb.KeyIPv6Hint:
+		default:
+			pairs = append(pairs, pair)
+		}
+	}
+
+	s.Value = pairs
 }

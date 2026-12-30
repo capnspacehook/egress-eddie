@@ -1,732 +1,307 @@
 package egresseddie
 
 import (
-	"context"
-	"fmt"
-	"net"
+	"bytes"
+	"flag"
 	"net/netip"
-	"strings"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
-	"github.com/florianl/go-nfqueue"
-	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
+	"codeberg.org/miekg/dns"
 	"go.uber.org/zap"
+	"pgregory.net/rapid"
+
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
 var (
-	// enable when debugging failures
-	debugLogging = false
-	dumpPackets  = false
+	testDebugLogging = flag.Bool("debug-log", false, "enable debug logging in tests")
 
-	disallowedIPv4Port = uint16(2001)
-	disallowedIPv6Port = uint16(2011)
-	ipv4Localhost      = netip.MustParseAddr("127.0.0.1").AsSlice()
-	ipv6Localhost      = netip.MustParseAddr("::1").AsSlice()
-	ipv4Answer         = netip.MustParseAddr("1.2.3.4").AsSlice()
-	ipv6Answer         = netip.MustParseAddr("::1:2:3:4").AsSlice()
-	ipv4Disallowed     = netip.MustParseAddr("4.3.2.1").AsSlice()
-	ipv6Disallowed     = netip.MustParseAddr("::4:3:2:1").AsSlice()
-	allowedCNAME       = "cname.org"
-	trafficPayload     = gopacket.Payload([]byte("https://bit.ly/3aeUqbo"))
+	returnedRcodes = []uint16{dns.RcodeSuccess, dns.RcodeFormatError, dns.RcodeRefused, dns.RcodeServerFailure}
 )
 
-func FuzzFiltering(f *testing.F) {
-	for _, tt := range configTests {
-		// only add valid configs to the corpus
-		if strings.HasPrefix(tt.testName, "valid") {
-			f.Add([]byte(tt.configStr))
-		}
+func newTestLogger(t rapid.TB) *zap.Logger {
+	t.Helper()
+
+	if !*testDebugLogging {
+		return zap.NewNop()
 	}
 
-	logger := zap.NewNop()
-	if debugLogging {
-		var err error
-		logger, err = zap.NewDevelopment()
-		if err != nil {
-			f.Fatalf("error creating logger: %v", err)
-		}
+	logger, err := zap.NewDevelopment()
+	if err != nil {
+		t.Fatalf("error creating logger: %v", err)
+	}
+	return logger
+}
+
+func FuzzHandler(f *testing.F) {
+	packetDir := filepath.Join("testdata", "dns_packets")
+	requestDir := filepath.Join(packetDir, "requests")
+	requestFiles, err := os.ReadDir(requestDir)
+	if err != nil {
+		f.Fatalf("error reading request packets directory: %v", err)
+	}
+	responseDir := filepath.Join(packetDir, "responses")
+	responseFiles, err := os.ReadDir(responseDir)
+	if err != nil {
+		f.Fatalf("error reading response packets directory: %v", err)
+	}
+	if len(requestFiles) != len(responseFiles) {
+		f.Fatalf("request and response directories have different number of files")
 	}
 
-	f.Fuzz(func(t *testing.T, cb []byte) {
-		config, err := parseConfigBytes(cb)
+	for i := range requestFiles {
+		reqFile := requestFiles[i]
+		respFile := responseFiles[i]
+		if reqFile.IsDir() || respFile.IsDir() {
+			f.Fatalf("request and response files must be regular files")
+		}
+
+		reqPath := filepath.Join(requestDir, reqFile.Name())
+		reqBytes, err := os.ReadFile(reqPath)
 		if err != nil {
+			f.Fatalf("error reading request packet file: %v", err)
+		}
+
+		respPath := filepath.Join(responseDir, respFile.Name())
+		respBytes, err := os.ReadFile(respPath)
+		if err != nil {
+			f.Fatalf("error reading response packet file: %v", err)
+		}
+
+		f.Add(reqBytes, respBytes, false, false)
+		f.Add(reqBytes, respBytes, true, false)
+		f.Add(reqBytes, respBytes, false, true)
+		f.Add(reqBytes, respBytes, true, true)
+	}
+
+	logger := newTestLogger(f)
+
+	me := NewMockEnforcer(logger)
+	sender := &MockSender{}
+
+	// TODO: create random valid config with rapid?
+	config := &Config{
+		TableName: "egress-eddie",
+		Filters: []FilterOptions{{
+			Name:             "fuzz",
+			ListenPort:       53,
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{allowedDomain, "bar", "baz.barf", "*.domain.org", "num[2-7].bers.lab"},
+			AllowedTargets:   []string{allowedTarget},
+		}},
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
+	}
+	if err := checkConfig(config); err != nil {
+		f.Fatalf("checking config: %v", err)
+	}
+
+	filters, err := CreateFilters(logger, config, false, *testDebugLogging)
+	if err != nil {
+		f.Fatalf("creating servers: %v", err)
+	}
+	f.Cleanup(func() { CloseFilters(filters) })
+
+	filter := filters[0]
+	w := NewMockResponseWriter("mock")
+
+	f.Fuzz(func(t *testing.T, reqBytes []byte, respBytes []byte, udpUpstream, permissiveMode bool) {
+		req := &dns.Msg{Data: bytes.Clone(reqBytes)}
+		// matches how dns.Server unpacks requests
+		req.Options = dns.MsgOptionUnpackQuestion
+		if err := req.Unpack(); err != nil {
 			t.SkipNow()
 		}
 
-		initMockEnforcers()
-		config.enforcerCreator = newMockEnforcer
-		config.resolver = &mockResolver{}
+		upstreamResp := &dns.Msg{Data: bytes.Clone(respBytes)}
+		upstreamResp.Options = dns.MsgOptionUnpack
+		if err := upstreamResp.Unpack(); err != nil {
+			t.SkipNow()
+		}
+		upstreamRespIPs := respIPSnapshot(upstreamResp)
 
-		// test that a config that passes validation won't cause a
-		// error/panic when starting filters
-		ctx, cancel := context.WithCancel(context.Background())
-		f, err := CreateFilters(ctx, logger, config, false)
+		upstream := "tcp"
+		if udpUpstream {
+			upstream = "udp"
+		}
+		w.Reset(upstream)
+		sender.Prepare(upstream, true, true, upstreamResp, nil)
+		me.Clear()
+
+		filter.permissiveMode = permissiveMode
+		filter.handleRequest(t.Context(), logger, w, req)
+		t.Cleanup(func() {
+			for _, sf := range filter.subFilters {
+				sf.allowedTargets.Clear()
+			}
+		})
+
+		if !sender.called && me.Len() != 0 {
+			t.Fatalf("no response sent but %d IPs allowed", me.Len())
+		}
+
+		resp, err := w.Response()
 		if err != nil {
-			failAndDumpConfig(t, cb, "error starting filters: %v", err)
-		}
-		f.Start()
-
-		allowIPv4Port := uint16(1000)
-		allowIPv6Port := uint16(1010)
-
-		// test that sending DNS requests, DNS responses, and traffic
-		// will not cause a panic and behaves as expected
-		for _, filter := range config.Filters {
-			debugLog(logger, "testing DNS on filter %q", filter.Name)
-
-			// TODO: handle cached hostnames and reverse lookups
-			if len(filter.AllowedHostnames) == 0 && !filter.AllowAllHostnames {
-				continue
-			}
-
-			allowedName := "google.com"
-			if len(filter.AllowedHostnames) > 0 {
-				allowedName = filter.AllowedHostnames[0]
-			}
-			// TODO: ensure this won't collide with another allowed hostname
-			disallowedName := "no" + allowedName + "no"
-
-			if filter.DNSQueue.eitherSet() {
-				checkBlockingDNSRequests(t, logger, cb, filter, false, disallowedIPv4Port, allowedName, disallowedName)
-				checkBlockingDNSRequests(t, logger, cb, filter, true, disallowedIPv6Port, allowedName, disallowedName)
-				checkAllowingDNS(t, logger, cb, config, filter, allowIPv4Port, allowIPv6Port, allowedName, disallowedName)
-
-				allowIPv4Port++
-				allowIPv6Port++
-			}
-
-			checkBlockingUnknownDNSReplies(t, logger, cb, config, allowedName)
+			t.Fatal(err)
 		}
 
-		for _, filter := range config.Filters {
-			debugLog(logger, "testing traffic on filter %q", filter.Name)
-
-			if !filter.TrafficQueue.eitherSet() {
-				continue
-			}
-
-			checkHandlingTraffic(t, logger, cb, filter)
+		if !resp.Response {
+			t.Fatal("response doesn't have response bit set")
+		}
+		if !resp.RecursionAvailable {
+			t.Fatal("response doesn't have recursion available bit set")
+		}
+		if resp.Authoritative || resp.Zero || resp.AuthenticatedData || resp.Security || resp.CompactAnswers || resp.Delegation {
+			t.Fatal("response has superfluous bit set")
+		}
+		if req.RecursionDesired != resp.RecursionDesired {
+			t.Fatalf("request and response recursion desired does not match: want %t got %t", req.RecursionDesired, resp.RecursionDesired)
+		}
+		if !permissiveMode && req.Opcode != resp.Opcode {
+			t.Fatalf("request and response opcode does not match: want %d got %d", req.Opcode, resp.Opcode)
 		}
 
-		cancel()
-		f.Stop()
+		if !sender.called {
+			// if the request was never forwarded upstream we should never
+			// receive a successful response and no answers or authorities
+			// should be set
+			if rc := resp.Rcode; rc != dns.RcodeFormatError && rc != dns.RcodeServerFailure && rc != dns.RcodeRefused {
+				t.Fatalf("unexpected rcode in response sent without upstream hit: %d", rc)
+			}
+			if len(resp.Answer) > 0 || len(resp.Ns) > 0 {
+				t.Fatal("unexpected answers and authorities in response without upstream hit")
+			}
+		}
+		// if a response was received with a success rcode, only a few
+		// rcodes should ever be returned
+		if sender.called && upstreamResp.Rcode == dns.RcodeSuccess && !slices.Contains(returnedRcodes, resp.Rcode) {
+			t.Fatalf("unexpected response rcode: %d", resp.Rcode)
+		}
+
+		// the request and response IDs and number of questions should
+		// always match
+		if resp.ID != req.ID {
+			t.Fatalf("response ID does not match request ID: want %d got %d", req.ID, resp.ID)
+		}
+		if len(resp.Question) > 1 {
+			t.Fatalf("response has more than 1 question: %d", len(resp.Question))
+		}
+
+		if len(req.Question) > 0 && len(resp.Question) > 0 {
+			reqQName := req.Question[0].Header().Name
+			respQName := resp.Question[0].Header().Name
+			// responses over UDP should always have the same question name
+			// with the same casing
+			if udpUpstream && respQName != reqQName {
+				t.Fatalf("UDP response question name does not match request question name: want %s got %s", reqQName, respQName)
+			}
+
+			if !permissiveMode {
+				lowerReqQName := utils.AsciiLower(reqQName)
+				lowerRespQName := utils.AsciiLower(respQName)
+				// the response question name should always match the
+				// request question name; if the upstream request is
+				// allowed or not, the response should have the question
+				// portion copied from the request
+				if lowerReqQName != lowerRespQName {
+					t.Fatalf("response question name does not case insensitively match request question name: want %s got %s", lowerReqQName, lowerRespQName)
+				}
+				if resp.Rcode == dns.RcodeSuccess && len(upstreamResp.Question) > 0 {
+					lowerUpstreamRespQName := utils.AsciiLower(upstreamResp.Question[0].Header().Name)
+					// if the upstream response was allowed the question
+					// name should match the original request
+					if lowerReqQName != lowerUpstreamRespQName {
+						t.Fatalf("upstream response question name does not case insensitively match request question name: want %s got %s", lowerReqQName, lowerUpstreamRespQName)
+					}
+				}
+			}
+		}
+
+		// responses over TCP should never be truncated
+		if !udpUpstream && !upstreamResp.Truncated && resp.Truncated {
+			t.Fatal("unexpected truncated response over TCP")
+		}
+		// pseudo and additional records should always be stripped out
+		if len(resp.Pseudo) > 0 {
+			t.Fatalf("unexpected pseudo records in response: %d", len(resp.Pseudo))
+		}
+		if len(resp.Extra) > 0 {
+			t.Fatalf("unexpected extra records in response: %d", len(resp.Extra))
+		}
+		// authority records should be stripped from successful responses
+		// with answers, otherwise only SOAs may remain
+		if resp.Rcode == dns.RcodeSuccess && len(resp.Answer) > 0 && len(resp.Ns) > 0 {
+			t.Fatalf("unexpected authority records in response: %d", len(resp.Ns))
+		}
+		for _, rr := range resp.Ns {
+			if _, ok := rr.(*dns.SOA); !ok {
+				t.Fatalf("unexpected non-SOA authority record in response: %s", rr)
+			}
+		}
+		// answer records should only be in responses when the response
+		// has a success rcode, otherwise they should be stripped out
+		if resp.Rcode != dns.RcodeSuccess && len(resp.Answer) > 0 {
+			t.Fatalf("unexpected answer records in response: %d", len(resp.Answer))
+		}
+
+		// the response is passed through even when it isn't validated
+		// in permissive mode so we can't assert anything about the answers
+		if !filter.permissiveMode && resp.Rcode == dns.RcodeSuccess {
+			if len(resp.Answer) != len(upstreamResp.Answer) {
+				t.Fatalf("response has %d answers, expected %d", len(resp.Answer), len(upstreamResp.Answer))
+			}
+			for i, rr := range resp.Answer {
+				rr.Header().TTL = 0
+				if !dns.Equal(rr, upstreamResp.Answer[i]) {
+					t.Fatalf("response answer %d does not match expected answer: want %+v got %+v", i, rr, upstreamResp.Answer[i])
+				}
+			}
+		}
+
+		// if the response has a non-success rcode, no IPs should be allowed
+		var respIPs map[netip.Addr]struct{}
+		// all IPs should be allowed in permissive mode unless they were
+		// rejected by CIDR filtering
+		if resp.Rcode == dns.RcodeSuccess || filter.permissiveMode {
+			respIPs = respIPSnapshot(resp)
+		}
+		allowedIPs := me.Snapshot()
+		if !filter.permissiveMode && len(respIPs) != me.Len() {
+			t.Fatalf("wrong number of allowed IPs: want %d got %d", len(respIPs), me.Len())
+		}
+
+		// all IPs that were in the response to the client should be allowed
+		for ip := range respIPs {
+			if _, ok := allowedIPs[ip]; !ok {
+				t.Errorf("IP %s in client response is not allowed", ip)
+			}
+		}
+		// all IPs that were allowed should be in the original response
+		for ip := range allowedIPs {
+			if _, ok := upstreamRespIPs[ip]; !ok {
+				t.Errorf("allowed IP %s is not in the response", ip)
+			}
+		}
 	})
 }
 
-func checkBlockingDNSRequests(t *testing.T, logger *zap.Logger, cb []byte, filter FilterOptions, ipv6 bool, port uint16, allowedName, disallowedName string) {
-	t.Helper()
-
-	reqn := filter.DNSQueue.IPv4
-	qType := layers.DNSTypeA
-	answerIP := ipv4Answer
-	if ipv6 {
-		reqn = filter.DNSQueue.IPv6
-		qType = layers.DNSTypeAAAA
-		answerIP = ipv6Answer
-	}
-
-	if reqn == 0 {
-		return
-	}
-
-	debugLog(logger, "send DNS request of allowed domain name on disallowed connection state")
-	sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-		ipv6:    ipv6,
-		srcPort: port,
-		dstPort: 53,
-		finalLayer: &layers.DNS{
-			QDCount: 1,
-			Questions: []layers.DNSQuestion{
-				{
-					Name:  []byte(allowedName),
-					Type:  qType,
-					Class: layers.DNSClassIN,
-				},
-			},
-		},
-		connState:       stateUntracked,
-		expectedVerdict: nfqueue.NfDrop,
-	})
-	debugLog(logger, "send DNS reply of allowed domain name on DNS request queue")
-	sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-		ipv6:    ipv6,
-		srcPort: port,
-		dstPort: 53,
-		finalLayer: &layers.DNS{
-			QDCount: 1,
-			Questions: []layers.DNSQuestion{
-				{
-					Name:  []byte(allowedName),
-					Type:  qType,
-					Class: layers.DNSClassIN,
-				},
-			},
-			ANCount: 1,
-			Answers: []layers.DNSResourceRecord{
-				{
-					Name:  []byte(allowedName),
-					Type:  qType,
-					Class: layers.DNSClassIN,
-					IP:    answerIP,
-				},
-			},
-		},
-		connState:       stateNew,
-		expectedVerdict: nfqueue.NfDrop,
-	})
-	if !filter.AllowAllHostnames {
-		debugLog(logger, "send DNS request of disallowed domain name")
-		sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-			ipv6:    ipv6,
-			srcPort: port,
-			dstPort: 53,
-			finalLayer: &layers.DNS{
-				QDCount: 1,
-				Questions: []layers.DNSQuestion{
-					{
-						Name:  []byte(disallowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-				},
-			},
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-		debugLog(logger, "send DNS request with no questions")
-		sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-			ipv6:            ipv6,
-			srcPort:         port,
-			dstPort:         53,
-			finalLayer:      &layers.DNS{},
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-		debugLog(logger, "send DNS request of disallowed and allowed domain names")
-		sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-			ipv6:    ipv6,
-			srcPort: port,
-			dstPort: 53,
-			finalLayer: &layers.DNS{
-				QDCount: 1,
-				Questions: []layers.DNSQuestion{
-					{
-						Name:  []byte(disallowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-					{
-						Name:  []byte(allowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-				},
-			},
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-		debugLog(logger, "send DNS request of allowed and disallowed domain names")
-		sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-			ipv6:    ipv6,
-			srcPort: port,
-			dstPort: 53,
-			finalLayer: &layers.DNS{
-				QDCount: 1,
-				Questions: []layers.DNSQuestion{
-					{
-						Name:  []byte(allowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-					{
-						Name:  []byte(disallowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-				},
-			},
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-	}
-}
-
-func checkBlockingUnknownDNSReplies(t *testing.T, logger *zap.Logger, cb []byte, config *Config, allowedName string) {
-	t.Helper()
-
-	check := func(ipv6 bool, n uint16) {
-		port := uint16(2001)
-		qType := layers.DNSTypeA
-		answerIP := ipv4Answer
-		if ipv6 {
-			port = uint16(2011)
-			qType = layers.DNSTypeAAAA
-			answerIP = ipv6Answer
-		}
-
-		debugLog(logger, "send DNS reply on a new connection")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:    ipv6,
-			srcPort: 53,
-			dstPort: port,
-			finalLayer: &layers.DNS{
-				QDCount: 1,
-				Questions: []layers.DNSQuestion{
-					{
-						Name:  []byte(allowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-				},
-				ANCount: 1,
-				Answers: []layers.DNSResourceRecord{
-					{
-						Name:  []byte(allowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-						IP:    answerIP,
-					},
-				},
-			},
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-		debugLog(logger, "send DNS reply on an unknown connection")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:    ipv6,
-			srcPort: 53,
-			dstPort: port,
-			finalLayer: &layers.DNS{
-				QDCount: 1,
-				Questions: []layers.DNSQuestion{
-					{
-						Name:  []byte(allowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-					},
-				},
-				ANCount: 1,
-				Answers: []layers.DNSResourceRecord{
-					{
-						Name:  []byte(allowedName),
-						Type:  qType,
-						Class: layers.DNSClassIN,
-						IP:    answerIP,
-					},
-				},
-			},
-			connState:       stateEstablished,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-	}
-
-	if n := config.InboundDNSQueue.IPv4; n != 0 {
-		check(false, n)
-	}
-	if n := config.InboundDNSQueue.IPv6; n != 0 {
-		check(true, n)
-	}
-}
-
-func checkAllowingDNS(t *testing.T, logger *zap.Logger, cb []byte, config *Config, filter FilterOptions, ip4Port, ip6Port uint16, allowedName, disallowedName string) {
-	t.Helper()
-
-	// If answers are allowed for too short of a time, we don't
-	// want to race against the connection getting forgotten.
-	// The self filter only processes DNS responses so it won't
-	// have an allowed answers duration set.
-	attemptReplies := filter.DNSQueue == config.SelfDNSQueue || (filter.DNSQueue != config.SelfDNSQueue && filter.AllowAnswersFor >= time.Millisecond)
-	allowVerdict := filter.AllowAllHostnames || filter.DNSQueue.eitherSet()
-
-	check := func(ipv6 bool, reqn, rplyn uint16) {
-		port := ip4Port
-		rType := layers.DNSTypeA
-		answerIP := ipv4Answer
-		if ipv6 {
-			port = ip6Port
-			rType = layers.DNSTypeAAAA
-			answerIP = ipv6Answer
-		}
-
-		sendAllowReq := func() {
-			sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-				ipv6:    ipv6,
-				srcPort: port,
-				dstPort: 53,
-				finalLayer: &layers.DNS{
-					QDCount: 1,
-					Questions: []layers.DNSQuestion{
-						{
-							Name:  []byte(allowedName),
-							Type:  rType,
-							Class: layers.DNSClassIN,
-						},
-					},
-				},
-				connState:       stateNew,
-				expectedVerdict: nfqueue.NfAccept,
-			})
-		}
-
-		debugLog(logger, "send DNS request of allowed domain name")
-		sendAllowReq()
-		if rplyn != 0 && attemptReplies {
-			debugLog(logger, "send DNS reply of allowed domain name")
-			sendPacket(t, logger, cb, mockEnforcers[rplyn], sendOpts{
-				ipv6:    ipv6,
-				srcPort: 53,
-				dstPort: port,
-				finalLayer: &layers.DNS{
-					QDCount: 1,
-					Questions: []layers.DNSQuestion{
-						{
-							Name:  []byte(allowedName),
-							Type:  rType,
-							Class: layers.DNSClassIN,
-						},
-					},
-					ANCount: 3,
-					Answers: []layers.DNSResourceRecord{
-						{
-							Name:  []byte(allowedName),
-							Type:  rType,
-							Class: layers.DNSClassIN,
-							IP:    answerIP,
-						},
-						{
-							Name:  []byte(allowedName),
-							Type:  layers.DNSTypeCNAME,
-							Class: layers.DNSClassIN,
-							CNAME: []byte(allowedCNAME),
-						},
-					},
-				},
-				connState:       stateEstablished,
-				expectedVerdict: boolToVerdict(allowVerdict),
-			})
-
-			debugLog(logger, "send DNS request of allowed domain name (2)")
-			sendAllowReq()
-			debugLog(logger, "testing blocking known DNS replies")
-			checkBlockingKnownDNSReplies(t, logger, cb, config, filter, ipv6, port, allowedName, disallowedName)
-
-			if filter.DNSQueue != config.SelfDNSQueue {
-				debugLog(logger, "send DNS request of allowed domain name from previous CNAME answer")
-				sendPacket(t, logger, cb, mockEnforcers[reqn], sendOpts{
-					ipv6:    ipv6,
-					srcPort: port,
-					dstPort: 53,
-					finalLayer: &layers.DNS{
-						QDCount: 1,
-						Questions: []layers.DNSQuestion{
-							{
-								Name:  []byte(allowedCNAME),
-								Type:  rType,
-								Class: layers.DNSClassIN,
-							},
-						},
-					},
-					connState:       stateNew,
-					expectedVerdict: nfqueue.NfAccept,
-				})
-
-				checkBlockingDNSRequests(t, logger, cb, filter, ipv6, port, allowedCNAME, disallowedName)
-			}
+func respIPSnapshot(resp *dns.Msg) map[netip.Addr]struct{} {
+	out := make(map[netip.Addr]struct{}, len(resp.Answer))
+	for _, rr := range resp.Answer {
+		switch ans := rr.(type) {
+		case *dns.A:
+			out[ans.Addr] = struct{}{}
+		case *dns.AAAA:
+			out[ans.Addr] = struct{}{}
+		default:
 		}
 	}
 
-	if reqn, rplyn := filter.DNSQueue.IPv4, config.InboundDNSQueue.IPv4; reqn != 0 {
-		check(false, reqn, rplyn)
-	}
-	if reqn, rplyn := filter.DNSQueue.IPv6, config.InboundDNSQueue.IPv6; reqn != 0 {
-		check(true, reqn, rplyn)
-	}
-}
-
-func checkBlockingKnownDNSReplies(t *testing.T, logger *zap.Logger, cb []byte, config *Config, filter FilterOptions, ipv6 bool, port uint16, allowedName, disallowedName string) {
-	t.Helper()
-
-	n := config.InboundDNSQueue.IPv4
-	rType := layers.DNSTypeA
-	answerIP := ipv4Answer
-	if ipv6 {
-		n = config.InboundDNSQueue.IPv6
-		rType = layers.DNSTypeAAAA
-		answerIP = ipv6Answer
-	}
-
-	debugLog(logger, "send DNS reply with disallowed domain name in question")
-	sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-		ipv6:    ipv6,
-		srcPort: 53,
-		dstPort: port,
-		finalLayer: &layers.DNS{
-			QDCount: 1,
-			Questions: []layers.DNSQuestion{
-				{
-					Name:  []byte(disallowedName),
-					Type:  rType,
-					Class: layers.DNSClassIN,
-				},
-			},
-			ANCount: 1,
-			Answers: []layers.DNSResourceRecord{
-				{
-					Name:  []byte(allowedName),
-					Type:  rType,
-					Class: layers.DNSClassIN,
-					IP:    answerIP,
-				},
-			},
-		},
-		connState:       stateEstablished,
-		expectedVerdict: nfqueue.NfDrop,
-	})
-
-	if filter.DNSQueue != config.SelfDNSQueue {
-		debugLog(logger, "send DNS reply with disallowed domain name in answer")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:    ipv6,
-			srcPort: 53,
-			dstPort: port,
-			finalLayer: &layers.DNS{
-				QDCount: 1,
-				Questions: []layers.DNSQuestion{
-					{
-						Name:  []byte(allowedName),
-						Type:  rType,
-						Class: layers.DNSClassIN,
-					},
-				},
-				ANCount: 1,
-				Answers: []layers.DNSResourceRecord{
-					{
-						Name:  []byte(disallowedName),
-						Type:  rType,
-						Class: layers.DNSClassIN,
-						IP:    answerIP,
-					},
-				},
-			},
-			connState:       stateEstablished,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-	}
-}
-
-func checkHandlingTraffic(t *testing.T, logger *zap.Logger, cb []byte, filter FilterOptions) {
-	t.Helper()
-
-	// If answers are allowed for too short of a time, we don't
-	// want to race against the connection getting forgotten.
-	// TODO: test reverse lookups
-	allowVerdict := filter.DNSQueue.eitherSet() && filter.AllowAnswersFor >= time.Millisecond
-
-	check := func(ipv6 bool, n uint16) {
-		localhostIP := ipv4Localhost
-		answerIP := ipv4Answer
-		disallowedIP := ipv4Disallowed
-		if ipv6 {
-			localhostIP = ipv6Localhost
-			answerIP = ipv6Answer
-			disallowedIP = ipv6Disallowed
-		}
-
-		debugLog(logger, "send traffic with allowed dst IP")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:            ipv6,
-			srcIP:           localhostIP,
-			dstIP:           answerIP,
-			srcPort:         1337,
-			dstPort:         420,
-			finalLayer:      trafficPayload,
-			connState:       stateNew,
-			expectedVerdict: boolToVerdict(allowVerdict),
-		})
-		debugLog(logger, "send traffic with allowed src IP")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:            ipv6,
-			srcIP:           answerIP,
-			dstIP:           localhostIP,
-			srcPort:         1337,
-			dstPort:         420,
-			finalLayer:      trafficPayload,
-			connState:       stateNew,
-			expectedVerdict: boolToVerdict(allowVerdict),
-		})
-		debugLog(logger, "send traffic with disallowed dst IP")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:            ipv6,
-			srcIP:           localhostIP,
-			dstIP:           disallowedIP,
-			srcPort:         1337,
-			dstPort:         420,
-			finalLayer:      trafficPayload,
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-		debugLog(logger, "send traffic with disallowed src IP")
-		sendPacket(t, logger, cb, mockEnforcers[n], sendOpts{
-			ipv6:            ipv6,
-			srcIP:           disallowedIP,
-			dstIP:           localhostIP,
-			srcPort:         1337,
-			dstPort:         420,
-			finalLayer:      trafficPayload,
-			connState:       stateNew,
-			expectedVerdict: nfqueue.NfDrop,
-		})
-	}
-
-	if n := filter.TrafficQueue.IPv4; n != 0 {
-		check(false, n)
-	}
-	if n := filter.TrafficQueue.IPv6; n != 0 {
-		check(true, n)
-	}
-}
-
-func failAndDumpConfig(t *testing.T, cb []byte, format string, a ...any) {
-	t.Helper()
-
-	t.Logf("config:\n---\n%s\n---\n\n", cb)
-	panic(fmt.Sprintf(format, a...))
-}
-
-func boolToVerdict(b bool) int {
-	v := nfqueue.NfDrop
-	if b {
-		v = nfqueue.NfAccept
-	}
-
-	return v
-}
-
-type sendOpts struct {
-	ipv6            bool
-	srcIP           net.IP
-	dstIP           net.IP
-	srcPort         uint16
-	dstPort         uint16
-	finalLayer      gopacket.SerializableLayer
-	connState       int
-	expectedVerdict int
-}
-
-var (
-	buf           = gopacket.NewSerializeBuffer()
-	serializeOpts = gopacket.SerializeOptions{
-		FixLengths: true,
-	}
-	packetID = uint32(1)
-)
-
-func sendPacket(t *testing.T, logger *zap.Logger, cb []byte, e *mockEnforcer, opts sendOpts) {
-	t.Helper()
-
-	var (
-		ipLayer         gopacket.SerializableLayer
-		ipLayerType     = layers.IPProtocolIPv4
-		verdictExpected bool
-	)
-	if opts.ipv6 {
-		ipLayerType = layers.IPProtocolIPv6
-	}
-
-	// if src or dst IPs aren't set, this is a DNS packet
-	if opts.srcIP == nil || opts.dstIP == nil {
-		// if src or dst IPs aren't set, set them to localhost for DNS packets
-		if !opts.ipv6 {
-			opts.srcIP = ipv4Localhost
-			opts.dstIP = ipv4Localhost
-		} else {
-			opts.srcIP = ipv6Localhost
-			opts.dstIP = ipv6Localhost
-		}
-
-		// Serialize and deserialize the DNS layer to ensure it can be
-		// decoded without errors. The fuzzer can sometimes create names
-		// in questions that can't be parsed by gopacket currently.
-		err := gopacket.SerializeLayers(buf, serializeOpts, opts.finalLayer)
-		if err != nil {
-			failAndDumpConfig(t, cb, "error serializing DNS packet: %v", err)
-		}
-
-		var (
-			dnsLayer layers.DNS
-			decoded  = make([]gopacket.LayerType, 0, 1)
-		)
-
-		parser := gopacket.NewDecodingLayerParser(layers.LayerTypeDNS, &dnsLayer)
-		err = parser.DecodeLayers(buf.Bytes(), &decoded)
-		if err == nil {
-			verdictExpected = true
-		}
-	}
-
-	if !opts.ipv6 {
-		ipLayer = &layers.IPv4{
-			Protocol: layers.IPProtocolUDP,
-			SrcIP:    opts.srcIP,
-			DstIP:    opts.dstIP,
-		}
-	} else {
-		ipLayer = &layers.IPv6{
-			NextHeader: layers.IPProtocolUDP,
-			SrcIP:      opts.srcIP,
-			DstIP:      opts.dstIP,
-		}
-	}
-
-	err := gopacket.SerializeLayers(buf, serializeOpts,
-		ipLayer,
-		&layers.UDP{
-			SrcPort: layers.UDPPort(opts.srcPort),
-			DstPort: layers.UDPPort(opts.dstPort),
-		},
-		opts.finalLayer,
-	)
-	if err != nil {
-		failAndDumpConfig(t, cb, "error serializing packet: %v", err)
-	}
-
-	debugLog(logger, "sending packet: ipv6=%t srcPort=%d dstPort=%d connState=%d verdict=%d",
-		opts.ipv6,
-		opts.srcPort,
-		opts.dstPort,
-		opts.connState,
-		opts.expectedVerdict,
-	)
-	if dumpPackets {
-		packet := gopacket.NewPacket(buf.Bytes(), ipLayerType, gopacket.Default)
-		debugLog(logger, packet.Dump())
-	}
-
-	e.hook(nfqueue.Attribute{
-		PacketID: ref(packetID),
-		CtInfo:   ref(uint32(opts.connState)),
-		Payload:  ref(buf.Bytes()),
-	})
-	verdict, ok := e.verdicts[packetID]
-	if verdictExpected && !ok {
-		failAndDumpConfig(t, cb, "packet did not receive a verdict")
-	}
-	if verdict != opts.expectedVerdict {
-		failAndDumpConfig(t, cb, "expected verdict %d got %d", opts.expectedVerdict, verdict)
-	}
-	delete(e.verdicts, packetID)
-
-	packetID++
-}
-
-func debugLog(logger *zap.Logger, format string, a ...any) {
-	if debugLogging {
-		logger.Sugar().Infof(format, a...)
-	}
-}
-
-func ref[T any](t T) *T {
-	return &t
+	return out
 }

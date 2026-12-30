@@ -5,5 +5,9 @@
 *.toml
 *.sh
 *.test
+*.nft
 
-./cmd/egress-eddie/egress-eddie
+dist/
+
+/egress-eddie
+/ee-configgen

@@ -1,646 +1,901 @@
 package egresseddie
 
 import (
-	"context"
-	"errors"
-	"flag"
-	"fmt"
-	"net"
-	"net/http"
 	"net/netip"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"syscall"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/anmitsu/go-shlex"
-	"github.com/florianl/go-nfqueue"
+	"codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
+	"codeberg.org/miekg/dns/rdata"
+	"github.com/capnspacehook/glob"
 	"github.com/matryer/is"
-	"go.uber.org/goleak"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
-	"golang.org/x/sys/unix"
+	"go.uber.org/zap/zaptest/observer"
+	"pgregory.net/rapid"
+
+	"github.com/capnspacehook/egress-eddie/timedcache"
+	"github.com/capnspacehook/egress-eddie/utils"
 )
 
-var (
-	binaryTests    = flag.Bool("binary-tests", false, "use compiled binary to test with landlock and seccomp enabled")
-	containerTests = flag.Bool("container-tests", false, "use Docker image to test with landlock and seccomp enabled")
-	eddieBinary    = flag.String("eddie-binary", "./egress-eddie", "path to compiled egress-eddie binary")
-	eddieImage     = flag.String("eddie-image", "egress-eddie:test", "Docker image to test with")
-	// Github hosted runners don't support IPv6, so can't test with IPv6
-	// in Github Actions
-	// see https://github.com/actions/runner-images/issues/668
-	enableIPv6 = flag.Bool("enable-ipv6", true, "enable testing IPv6")
-)
+var answerIP = netip.MustParseAddr("93.184.216.34")
 
-func TestFiltering(t *testing.T) {
-	configStr := `
-inboundDNSQueue.ipv4 = 1
-inboundDNSQueue.ipv6 = 10
+func TestDomainAllowed(t *testing.T) {
+	t.Parallel()
 
-[[filters]]
-name = "test"
-dnsQueue.ipv4 = 1000
-dnsQueue.ipv6 = 1010
-trafficQueue.ipv4 = 1001
-trafficQueue.ipv6 = 1011
-allowAnswersFor = "3s"
-allowedHostnames = [
-	"debian.org",
-	"facebook.com",
-	"google.com",
-	"gist.github.com",
-	"twitter.com",
-]`
-
-	initFilters(
-		t,
-		configStr,
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 1",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 1000",
-			"-A OUTPUT -p tcp --dport 443 -m state --state NEW -j NFQUEUE --queue-num 1001",
-		},
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 10",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 1010",
-			"-A OUTPUT -p tcp --dport 443 -m state --state NEW -j NFQUEUE --queue-num 1011",
-		},
-	)
-	client4, client6 := getHTTPClients()
-
-	t.Run("allowed requests", func(t *testing.T) {
-		is := is.New(t)
-
-		err := makeHTTPReqs(client4, client6, "https://google.com")
-		is.NoErr(err) // request to allowed hostname should succeed
-
-		err = makeHTTPReqs(client4, client6, "https://news.google.com")
-		is.NoErr(err) // request to allowed subdomain of hostname should succeed
-
-		// TODO: github.com does not have AAAA record, so this will fail over
-		// IPv6. Find other website that will work here
-		err = makeHTTPReqs(client4, nil, "https://gist.github.com")
-		is.NoErr(err) // request to allowed hostname should succeed
-
-		err = makeHTTPReqs(client4, nil, "https://github.com")
-		is.NoErr(err) // request to allowed hostname from response CNAME should succeed
-	})
-
-	t.Run("blocked requests", func(t *testing.T) {
-		is := is.New(t)
-
-		err := makeHTTPReqs(client4, client6, "https://microsoft.com")
-		is.True(reqFailed(err)) // request to disallowed hostname should fail
-
-		err = makeHTTPReqs(client4, client6, "https://ggoogle.com")
-		is.True(reqFailed(err)) // test subdomain matching works correctly
-
-		_, err = client4.Get("https://1.1.1.1")
-		is.True(reqFailed(err)) // request to IPv4 IP of disallowed hostname should fail
-		if *enableIPv6 {
-			_, err = client6.Get("https://[2606:4700:4700::1111]")
-			is.True(reqFailed(err)) // request to IPv6 IP of disallowed hostname should fail
-		}
-	})
-
-	t.Run("MX", func(t *testing.T) {
-		is := is.New(t)
-
-		mailDomains, err := net.DefaultResolver.LookupMX(getTimeout(t), "twitter.com")
-		is.NoErr(err) // MX request to allowed hostname should succeed
-
-		for _, mailDomain := range mailDomains {
-			_, _, err = lookupIPs(t, mailDomain.Host)
-			is.NoErr(err) // lookup of allowed mail hostname should succeed
-		}
-	})
-
-	t.Run("NS", func(t *testing.T) {
-		is := is.New(t)
-
-		nameServers, err := net.DefaultResolver.LookupNS(getTimeout(t), "facebook.com")
-		is.NoErr(err) // NS request to allowed hostname should succeed
-
-		for _, nameServer := range nameServers {
-			_, _, err = lookupIPs(t, nameServer.Host)
-			is.NoErr(err) // lookup of allowed name server should succeed
-		}
-	})
-
-	t.Run("SRV", func(t *testing.T) {
-		is := is.New(t)
-
-		_, servers, err := net.DefaultResolver.LookupSRV(getTimeout(t), "https", "tcp", "deb.debian.org")
-		is.NoErr(err) // SRV request to allowed hostname should succeed
-
-		for _, server := range servers {
-			_, _, err = lookupIPs(t, server.Target)
-			is.NoErr(err) // lookup of allowed server should succeed
-		}
-	})
-
-	t.Run("expired IP", func(t *testing.T) {
-		is := is.New(t)
-
-		addrs4, addrs6, err := lookupIPs(t, "google.com")
-		is.NoErr(err) // lookup of allowed hostname should succeed
-
-		time.Sleep(4 * time.Second) // wait until IPs should expire
-
-		_, err = client4.Get("https://" + addrs4[0].Unmap().String())
-		is.True(reqFailed(err)) // request to expired IPv4 IP should fail
-		if *enableIPv6 {
-			_, err = client6.Get("https://[" + addrs6[0].Unmap().String() + "]")
-			is.True(reqFailed(err)) // request to expired IPv6 IP should fail
-		}
-	})
+	rapid.Check(t, testDomainAllowed)
 }
 
-func TestAllowAll(t *testing.T) {
-	configStr := `
-inboundDNSQueue.ipv4 = 1
-inboundDNSQueue.ipv6 = 10
-
-[[filters]]
-name = "test"
-dnsQueue.ipv4 = 1000
-dnsQueue.ipv6 = 1010
-allowAllHostnames = true`
-
-	initFilters(
-		t,
-		configStr,
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 1",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 1000",
-		},
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 10",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 1010",
-		},
-	)
-	client4, client6 := getHTTPClients()
-
-	is := is.New(t)
-
-	err := makeHTTPReqs(client4, client6, "https://harmony.shinesparkers.net")
-	is.NoErr(err) // request to hostname should succeed
+func FuzzDomainAllowed(f *testing.F) {
+	f.Fuzz(rapid.MakeFuzz(testDomainAllowed))
 }
 
-func TestCaching(t *testing.T) {
-	configStr := `
-inboundDNSQueue.ipv4 = 1
-inboundDNSQueue.ipv6 = 10
-selfDNSQueue.ipv4 = 100
-selfDNSQueue.ipv6 = 110
+func testDomainAllowed(t *rapid.T) {
+	allowedDomain := GenDomainName().Draw(t, "allowedDomain")
+	label := GenLabel().Draw(t, "label")
 
-[[filters]]
-name = "test"
-trafficQueue.ipv4 = 1001
-trafficQueue.ipv6 = 1011
-reCacheEvery = "1m"
-cachedHostnames = [
-	"digitalocean.com",
-]`
-
-	is := is.New(t)
-
-	addrs, err := net.DefaultResolver.LookupNetIP(getTimeout(t), "ip4", "digitalocean.com")
-	is.NoErr(err)
-
-	initFilters(
-		t,
-		configStr,
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 1",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 100",
-			"-A OUTPUT -p tcp --dport 80 -m state --state NEW -j NFQUEUE --queue-num 1001",
-		},
-		[]string{
-			"-A INPUT -p udp --sport 53 -m state --state ESTABLISHED -j NFQUEUE --queue-num 10",
-			"-A OUTPUT -p udp --dport 53 -j NFQUEUE --queue-num 110",
-			"-A OUTPUT -p tcp --dport 80 -m state --state NEW -j NFQUEUE --queue-num 1011",
-		},
-	)
-	client4, _ := getHTTPClients()
-
-	// wait until hostnames responses are cached by filters
-	time.Sleep(3 * time.Second)
-
-	for _, addr := range addrs {
-		// skip IPv6 addresses, causes an error when preforming a GET request
-		addr = addr.Unmap()
-
-		resp, err := client4.Get("http://" + addr.String())
-		is.NoErr(err) // request to IP of cached hostname should succeed
-		resp.Body.Close()
+	equal := strings.EqualFold(label, allowedDomain)
+	lastDotIdx := strings.LastIndexByte(allowedDomain, '.')
+	var lastLabelEqual bool
+	if lastDotIdx != -1 && len(allowedDomain) > lastDotIdx+1 {
+		lastLabelEqual = strings.EqualFold(allowedDomain[lastDotIdx+1:], label)
 	}
 
-	_, err = net.DefaultResolver.LookupNetIP(getTimeout(t), "ip4", "microsoft.com")
-	is.True(reqFailed(err)) // lookup of disallowed domain should fail
-}
-
-func TestFiltersStart(t *testing.T) {
-	if *binaryTests {
-		t.Skip()
+	lowerAllowedDomain := strings.ToLower(allowedDomain)
+	matcher, err := createDomainMatcher(lowerAllowedDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subPattern := "*." + lowerAllowedDomain
+	subMatcher, err := createDomainMatcher(subPattern)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	configBytes := []byte(`
-inboundDNSQueue.ipv6 = 10
-selfDNSQueue.ipv6 = 110
+	f := &Filter{
+		subFilters: []subFilter{{
+			opts: &SubFilterOptions{
+				allowedDomainMatchers: []glob.Glob{matcher, subMatcher},
+			},
+			allowedTargets: timedcache.New[string, struct{}](zap.NewNop()),
+		}},
+		logger: zap.NewNop(),
+	}
 
-[[filters]]
-name = "test"
-dnsQueue.ipv6 = 1010
-trafficQueue.ipv6 = 1011
-reCacheEvery = "1m"
-cachedHostnames = [
-	"example.com",
-]
-allowAnswersFor = "1s"
-allowedHostnames = [
-	"test.org"
-]`)
+	if !domainAllowed(t, f, strings.ToLower(allowedDomain)) {
+		t.Fatal("lowercased allowed domain should be allowed")
+	}
+	if !domainAllowed(t, f, strings.ToUpper(allowedDomain)) {
+		t.Fatal("uppercased allowed domain should be allowed")
+	}
 
-	is := is.New(t)
+	if !domainAllowed(t, f, allowedDomain) {
+		t.Fatal("allowed domain should be allowed")
+	}
+	if domainAllowed(t, f, "."+allowedDomain) {
+		t.Fatal("allowed domain with leading dot should not be allowed")
+	}
+	newDomain := label + "." + allowedDomain
+	if !domainAllowed(t, f, newDomain) {
+		t.Fatal("subdomain of allowed domain should be allowed")
+	}
+	if !domainAllowed(t, f, strings.ToLower(newDomain)) {
+		t.Fatal("lowercased subdomain of allowed domain should be allowed")
+	}
+	if !domainAllowed(t, f, strings.ToUpper(newDomain)) {
+		t.Fatal("uppercased subdomain of allowed domain should be allowed")
+	}
 
-	config, err := parseConfigBytes(configBytes)
-	is.NoErr(err)
+	if domainAllowed(t, f, label+allowedDomain) {
+		t.Fatal("random string prepended to allowed domain should not be allowed")
+	}
+	if domainAllowed(t, f, allowedDomain+label) {
+		t.Fatal("random string concatenated to allowed domain should not be allowed")
+	}
+	if domainAllowed(t, f, label+allowedDomain+label) {
+		t.Fatal("random string surrounding allowed domain should not be allowed")
+	}
 
-	config.enforcerCreator = newMockEnforcer
-
-	t.Run("filters waiting", func(t *testing.T) {
-		is := is.New(t)
-
-		initMockEnforcers()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		f, err := CreateFilters(ctx, zap.NewNop(), config, false)
-		is.NoErr(err)
-		t.Cleanup(func() {
-			cancel()
-			f.Stop()
-		})
-
-		finishedAt := make(chan time.Time)
-
-		go func() {
-			mockEnforcers[config.InboundDNSQueue.IPv6].hook(nfqueue.Attribute{})
-			t.Log("finished DNS reply queue")
-			finishedAt <- time.Now()
-		}()
-		// the self-filter will be the first filter
-		testFilter := config.Filters[1]
-		go func() {
-			mockEnforcers[testFilter.DNSQueue.IPv6].hook(nfqueue.Attribute{})
-			t.Log("finished DNS request queue")
-			finishedAt <- time.Now()
-		}()
-		go func() {
-			mockEnforcers[testFilter.TrafficQueue.IPv6].hook(nfqueue.Attribute{})
-			t.Log("finished generic queue")
-			finishedAt <- time.Now()
-		}()
-
-		time.Sleep(time.Second)
-		startedAt := time.Now()
-		f.Start()
-		t.Log("starting filters")
-
-		for range 3 {
-			t := <-finishedAt
-			is.True(t.After(startedAt)) // packet handling should have finished after filters were started
+	if !equal && !lastLabelEqual {
+		if domainAllowed(t, f, allowedDomain+"."+label) {
+			t.Fatal("random label concatenated to allowed domain should not be allowed")
 		}
-	})
-
-	t.Run("stopping without starting", func(t *testing.T) {
-		is := is.New(t)
-
-		// test that goroutines are cleanly shutdown
-		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
-
-		// use real nfqueues
-		config.enforcerCreator = nil
-		ctx, cancel := context.WithCancel(context.Background())
-		f, err := CreateFilters(ctx, zap.NewNop(), config, false)
-		is.NoErr(err)
-
-		cancel()
-		f.Stop()
-	})
+		if domainAllowed(t, f, label+"."+allowedDomain+"."+label) {
+			t.Fatal("random label surrounding allowed domain should not be allowed")
+		}
+	}
+	if equal && !domainAllowed(t, f, label) {
+		t.Fatal("label equal to allowed domain should be allowed")
+	}
 }
 
-func initFilters(t *testing.T, configStr string, iptablesRules, ip6tablesRules []string) {
+func domainAllowed(t *rapid.T, f *Filter, domain string) bool {
 	t.Helper()
 
-	switch {
-	case *binaryTests:
-		initBinaryFilters(t, configStr, iptablesRules, ip6tablesRules)
-	case *containerTests:
-		initContainerFilters(t, configStr, ip6tablesRules, ip6tablesRules)
-	default:
-		initStandardFilters(t, configStr, iptablesRules, ip6tablesRules)
+	ok, err := f.domainAllowed(domain, matchAllSubfilters)
+	if err != nil {
+		t.Log(err)
 	}
+	return ok.any()
 }
 
-func initBinaryFilters(t *testing.T, configStr string, iptablesRules, ip6tablesRules []string) {
-	t.Helper()
+func TestAnswerHandling(t *testing.T) {
+	t.Parallel()
 
-	if _, err := exec.LookPath(*eddieBinary); err != nil {
-		t.Fatalf("error finding egress eddie binary: %v", err)
-	}
-	if _, err := exec.LookPath("strace"); err != nil {
-		t.Fatalf("error finding strace: %v", err)
-	}
+	rapid.Check(t, testAnswerHandling)
+}
 
-	configPath := filepath.Join(t.TempDir(), "config.toml")
-	f, err := os.Create(configPath)
-	if err != nil {
-		t.Fatalf("error creating config file: %v", err)
-	}
-	if _, err = f.WriteString(configStr); err != nil {
-		t.Fatalf("error writing config file: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("error closing config file: %v", err)
-	}
+func testAnswerHandling(t *rapid.T) {
+	logger := newTestLogger(t)
 
-	iptablesCmd(t, false, "-F")
-	for _, command := range iptablesRules {
-		iptablesCmd(t, false, command)
-	}
+	me := NewMockEnforcer(logger)
+	sender := &MockSender{}
 
-	iptablesCmd(t, true, "-F")
-	for _, command := range ip6tablesRules {
-		iptablesCmd(t, true, command)
-	}
-
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("error getting working directory: %v", err)
-	}
-	tracePath := filepath.Join(wd, "trace.txt")
-
-	// trace the binary so offending syscalls can be more easily found
-	eddieCmd := exec.Command("strace", "-f", "-o", tracePath, *eddieBinary, "-c", configPath, "-d", "-f")
-	eddieCmd.Stdout = os.Stdout
-	eddieCmd.Stderr = os.Stderr
-	eddieCmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
-	}
-	if err := eddieCmd.Start(); err != nil {
-		t.Fatalf("error starting egress eddie binary: %v", err)
-	}
-
-	time.Sleep(time.Second)
-
-	t.Cleanup(func() {
-		err := unix.Kill(-eddieCmd.Process.Pid, unix.SIGINT)
-		if err != nil {
-			t.Errorf("error killing egress eddie process: %v", err)
+	numSubFilters := rapid.IntRange(2, 5).Draw(t, "numSubFilters")
+	subOpts := make([]SubFilterOptions, numSubFilters)
+	for i := range numSubFilters {
+		subOpts[i] = SubFilterOptions{
+			Name:       strconv.Itoa(i),
+			AllowedRRs: drawAllowedRRs(t),
+		}
+		// ensure at least one subfilter is not allowing all domains
+		if i != 0 && rapid.IntRange(0, 4).Draw(t, "allowAllDomains") == 0 {
+			subOpts[i].AllowAllDomains = true
+			continue
 		}
 
-		done := make(chan struct{})
-		go func() {
-			err := eddieCmd.Wait()
-			done <- struct{}{}
-			if err != nil {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) {
-					t.Errorf("egress eddie exited with error: %v", err)
-				}
+		numAllowedDomains := rapid.IntRange(1, 5).Draw(t, "numAllowedDomains")
+		subOpts[i].AllowedDomains = make([]string, numAllowedDomains)
+		for j := range numAllowedDomains {
+			subOpts[i].AllowedDomains[j] = drawAllowedName(t, i, subOpts[i].AllowedDomains, subOpts, false)
+		}
+		numAllowedTargets := rapid.IntRange(1, 5).Draw(t, "numAllowedTargets")
+		subOpts[i].AllowedTargets = make([]string, numAllowedTargets)
+		for j := range numAllowedTargets {
+			subOpts[i].AllowedTargets[j] = drawAllowedName(t, i, subOpts[i].AllowedTargets, subOpts, true)
+		}
+	}
+
+	config := &Config{
+		TableName: "egress-eddie",
+		Filters: []FilterOptions{{
+			Name:             "test",
+			ListenPort:       53, // unused but set to satisfy checkConfig
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			// allow all IP addresses in answers
+			AllowedAnswerCIDRs: []netip.Prefix{
+				netip.MustParsePrefix("0.0.0.0/0"),
+				netip.MustParsePrefix("::/0"),
+			},
+			SubFilters: subOpts,
+		}},
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
+	}
+	if err := checkConfig(config); err != nil {
+		t.Fatalf("checking config: %v", err)
+	}
+	permissive := rapid.Bool().Draw(t, "permissive")
+
+	filters, err := CreateFilters(logger, config, permissive, false)
+	if err != nil {
+		t.Fatalf("creating filters: %v", err)
+	}
+	t.Cleanup(func() { CloseFilters(filters) })
+	f := filters[0]
+
+	var req *dns.Msg
+	qType := rapid.SampledFrom(possibleRRTypes).Draw(t, "qType")
+	if rapid.IntRange(0, 9).Draw(t, "reqMatches") != 0 {
+		sf := rapid.SampledFrom(subOpts).Filter(func(sfo SubFilterOptions) bool {
+			return !sfo.AllowAllDomains
+		}).Draw(t, "subFilter")
+		domain := rapid.SampledFrom(sf.AllowedDomains).Draw(t, "domain")
+		req = dns.NewMsg(domain, qType)
+	} else {
+		req = dns.NewMsg(GenDomainName().Draw(t, "domain"), qType)
+	}
+
+	reqInfo, combinedReqRes, valReqErr := f.validateRequest(req)
+	if valReqErr != nil && !expectedAnswerErr(valReqErr) {
+		t.Fatalf("validating request: %v", valReqErr)
+	}
+	// enforcing or permissive mode should not affect whether a request
+	// is approved or not
+	f.permissiveMode = !permissive
+	if _, _, diffModeErr := f.validateRequest(req); errsDisagree(valReqErr, diffModeErr) {
+		t.Fatalf("validating request with different modes disagrees: %v != %v", valReqErr, diffModeErr)
+	}
+	f.permissiveMode = permissive
+
+	resp, respIPs := drawResponse(t, req, subOpts)
+	if *testDebugLogging {
+		t.Logf("config:\n%s\n\nrequest:\n%s\n\nresponse:\n%s", config, req, resp)
+	}
+
+	t.Log("validating response with all subfilters")
+	combinedIPs, _, valRespErr := f.validateResponse(reqInfo, resp, combinedReqRes, false)
+	if valRespErr != nil && !expectedAnswerErr(valRespErr) {
+		t.Fatalf("validating response: %v", valRespErr)
+	}
+	// if in enforcing mode the request was rejected the match result
+	// matching no subfilters should cause any response to be rejected
+	if !permissive && valReqErr != nil && valRespErr == nil && len(resp.Answer) > 0 {
+		t.Fatalf("request was rejected but response was not; validateRequest returned %v", valReqErr)
+	}
+
+	// if the request was not rejected enforcing and permissive modes
+	// should agree on whether the response should be allowed
+	if valReqErr == nil {
+		f.permissiveMode = !permissive
+		_, _, diffModeErr := f.validateResponse(reqInfo, resp, combinedReqRes, false)
+		if errsDisagree(valRespErr, diffModeErr) {
+			t.Fatalf("validating response with different modes disagrees: %v != %v", valRespErr, diffModeErr)
+		}
+		f.permissiveMode = permissive
+	}
+
+	// all allowed IPs should be IPs in the response and only be allowed
+	// by a subset of the subfilters that matched the request
+	for ip, me := range combinedIPs {
+		if !slices.Contains(respIPs, ip) {
+			t.Errorf("allowed IP %s is not in the response", ip)
+		}
+		if me.ttl == 0 {
+			t.Errorf("allowed IP %s has a zero TTL", ip)
+		}
+		for i := range subOpts {
+			if me.res.get(i) && !combinedReqRes.get(i) {
+				t.Errorf("IP %s is allowed by subfilter %d but not by the request", ip, i)
 			}
-		}()
+			if !me.res.get(i) {
+				continue
+			}
 
-		timeout := time.After(3 * time.Second)
-		select {
-		case <-done:
-		case <-timeout:
-			t.Error("timeout waiting for egress eddie process to finish")
-			_ = eddieCmd.Process.Kill()
-		}
-
-		iptablesCmd(t, false, "-F")
-		iptablesCmd(t, true, "-F")
-	})
-}
-
-func initContainerFilters(t *testing.T, configStr string, iptablesRules, ip6tablesRules []string) {
-	t.Helper()
-
-	configPath := filepath.Join(t.TempDir(), "config.toml")
-	f, err := os.Create(configPath)
-	if err != nil {
-		t.Fatalf("error creating config file: %v", err)
-	}
-	if _, err = f.WriteString(configStr); err != nil {
-		t.Fatalf("error writing config file: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("error closing config file: %v", err)
-	}
-
-	for _, command := range iptablesRules {
-		iptablesCmd(t, false, command)
-	}
-
-	for _, command := range ip6tablesRules {
-		iptablesCmd(t, true, command)
-	}
-
-	volume := fmt.Sprintf("-v=%s:/config.toml:ro", configPath)
-	dockerCmd := exec.Command(
-		"docker",
-		"run",
-		"--cap-add=NET_ADMIN",
-		"--net=host",
-		volume,
-		"--rm",
-		*eddieImage,
-		"-c=/config.toml",
-		"-d",
-		"-f",
-	)
-	dockerCmd.Stdout = os.Stdout
-	dockerCmd.Stderr = os.Stderr
-	if err := dockerCmd.Start(); err != nil {
-		t.Fatalf("error starting egress eddie container: %v", err)
-	}
-
-	time.Sleep(time.Second)
-
-	t.Cleanup(func() {
-		err := dockerCmd.Process.Signal(os.Interrupt)
-		if err != nil {
-			t.Errorf("error killing egress eddie container: %v", err)
-		}
-
-		if err := dockerCmd.Wait(); err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				t.Errorf("egress eddie exited with container: %v", err)
+			if ip.Is4() && !slices.Contains(subOpts[i].allowedRRTypes, dns.TypeA) {
+				t.Errorf("IPv4 IP %s allowed by subfilter %d but A RRs are not allowed", ip, i)
+			} else if ip.Is6() && !slices.Contains(subOpts[i].allowedRRTypes, dns.TypeAAAA) {
+				t.Errorf("IPv6 IP %s allowed by subfilter %d but AAAA RRs are not allowed", ip, i)
+			}
+			if !slices.Contains(subOpts[i].allowedRRTypes, qType) {
+				t.Errorf("IP %s allowed by subfilter %d but question type %s is not allowed",
+					ip, i, rrTypeToString(qType))
 			}
 		}
-
-		iptablesCmd(t, false, "-F")
-		iptablesCmd(t, true, "-F")
-	})
-}
-
-func initStandardFilters(t *testing.T, configStr string, iptablesRules, ip6tablesRules []string) {
-	t.Helper()
-
-	config, err := parseConfigBytes([]byte(configStr))
-	if err != nil {
-		t.Fatalf("error parsing config: %v", err)
 	}
 
-	iptablesCmd(t, false, "-F")
-	for _, command := range iptablesRules {
-		iptablesCmd(t, false, command)
-	}
+	// validate the response with each subfilter individually; the allowed
+	// IPs of each subfilter should be a subset of what was allowed when
+	// validated by all the subfilters combined, and validating with all
+	// subfilters should never match an IP to a subfilter that the subfilter
+	// won't by itself.
+	subFilters := slices.Clone(f.subFilters)
+	f.subFilters = f.subFilters[:1]
+	for i := range subFilters {
+		f.subFilters[0] = subFilters[i]
 
-	iptablesCmd(t, true, "-F")
-	for _, command := range ip6tablesRules {
-		iptablesCmd(t, true, command)
-	}
-
-	logCfg := zap.NewProductionConfig()
-	logCfg.OutputPaths = []string{"stderr"}
-	logCfg.Level.SetLevel(zap.DebugLevel)
-	logCfg.EncoderConfig.TimeKey = "time"
-	logCfg.EncoderConfig.EncodeTime = zapcore.RFC3339NanoTimeEncoder
-	logCfg.DisableCaller = true
-
-	logger, err := logCfg.Build()
-	if err != nil {
-		t.Fatalf("error creating logger: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	filters, err := CreateFilters(ctx, logger, config, true)
-	if err != nil {
-		t.Fatalf("error starting filters: %v", err)
-	}
-	filters.Start()
-
-	t.Cleanup(func() {
-		cancel()
-		filters.Stop()
-		iptablesCmd(t, false, "-F")
-		iptablesCmd(t, true, "-F")
-	})
-}
-
-func iptablesCmd(t *testing.T, ipv6 bool, args string) {
-	t.Helper()
-
-	splitArgs, err := shlex.Split(args, true)
-	if err != nil {
-		t.Fatalf("error spitting command %v: %v", args, err)
-	}
-
-	cmd := "iptables"
-	if ipv6 {
-		cmd = "ip6tables"
-	}
-
-	if err := exec.Command(cmd, splitArgs...).Run(); err != nil {
-		t.Fatalf("error running command %v: %v", args, err)
-	}
-}
-
-func getHTTPClients() (*http.Client, *http.Client) {
-	dialer := net.Dialer{
-		FallbackDelay: -1,
-	}
-	tp4 := &http.Transport{
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp4", addr)
-		},
-		MaxIdleConns:      1,
-		DisableKeepAlives: true,
-	}
-	tp6 := &http.Transport{
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp6", addr)
-		},
-		MaxIdleConns:      1,
-		DisableKeepAlives: true,
-	}
-
-	client4 := &http.Client{
-		Transport: tp4,
-		Timeout:   3 * time.Second,
-	}
-	client6 := &http.Client{
-		Transport: tp6,
-		Timeout:   3 * time.Second,
-	}
-
-	return client4, client6
-}
-
-func makeHTTPReqs(client4, client6 *http.Client, addr string) error {
-	if client4 != nil {
-		resp, err := client4.Get(addr)
-		if err != nil {
-			return err
+		reqInfo, reqRes, err := f.validateRequest(req)
+		if err != nil && !expectedAnswerErr(err) {
+			t.Fatalf("validating request: %v", err)
 		}
-		resp.Body.Close()
-	}
-
-	if *enableIPv6 && client6 != nil {
-		resp, err := client6.Get(addr)
-		if err != nil {
-			return err
+		t.Logf("validating response with subfilter %d", i)
+		ips, _, err := f.validateResponse(reqInfo, resp, reqRes, false)
+		if err != nil && !expectedAnswerErr(err) {
+			t.Fatalf("validating response: %v", err)
 		}
-		resp.Body.Close()
-	}
 
-	return nil
-}
+		if permissive && len(ips) != len(combinedIPs) {
+			// all IPs must be allowed in permissive mode
+			t.Fatalf("permissive subfilter %d: allowed IPs doesn't match combined IPs: %d != %d", i, len(ips), len(combinedIPs))
+		} else if !permissive && len(ips) > len(combinedIPs) {
+			t.Fatalf("subfilter %d: more allowed IPs than combined IPs: %d > %d", i, len(ips), len(combinedIPs))
+		}
 
-func lookupIPs(t *testing.T, host string) (ips4 []netip.Addr, ips6 []netip.Addr, err error) {
-	t.Helper()
-
-	ips4, err = net.DefaultResolver.LookupNetIP(getTimeout(t), "ip4", host)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if *enableIPv6 {
-		ips6, err = net.DefaultResolver.LookupNetIP(getTimeout(t), "ip6", host)
-		if err != nil {
-			return nil, nil, err
+		for ip, mi := range ips {
+			combinedMi, ok := combinedIPs[ip]
+			if !ok {
+				t.Fatalf("allowed IP %s is not in combined IPs", ip)
+			}
+			if mi.ttl == 0 {
+				t.Errorf("allowed IP %s has a zero TTL", ip)
+			}
+			if mi.res.get(0) && !combinedMi.res.get(i) {
+				t.Errorf("subfilter %d: allowed IP %s is not allowed by combined IP", i, ip)
+			}
+			if !mi.res.get(0) && combinedMi.res.get(i) {
+				t.Errorf("subfilter %d: IP %s allowed by combined but not solo", i, ip)
+			}
 		}
 	}
-
-	return ips4, ips6, nil
 }
 
-func reqFailed(err error) bool {
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return true
-	}
-
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
+// expectedAnswerErr reports whether err is an expected error that
+// is the result of a domain name, RR type or SOA owner the config
+// rejects; anything else is unexpected and should fail the test.
+// TODO: return concrete error types so this can check for them instead
+func expectedAnswerErr(err error) bool {
+	for _, expected := range []string{
+		"domain name ",
+		"disallowed RR type ",
+		"SOA owner name ",
+	} {
+		if strings.Contains(err.Error(), expected) {
+			return true
+		}
 	}
 
 	return false
 }
 
-func getTimeout(t *testing.T) context.Context {
+func errsDisagree(err1, err2 error) bool {
+	return (err1 == nil && err2 != nil) || (err1 != nil && err2 == nil)
+}
+
+func drawAllowedName(t *rapid.T, sfIdx int, allowedNames []string, subFilters []SubFilterOptions, target bool) string {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	t.Cleanup(cancel)
+	filter := func(s string) bool {
+		ok := !slices.Contains(allowedNames, s)
+		if target && ok {
+			return !slices.Contains(subFilters[sfIdx].AllowedDomains, s)
+		}
+		return ok
+	}
 
-	return ctx
+	if sfIdx > 0 && rapid.Bool().Draw(t, "drawOverlappingName") {
+		index := rapid.IntRange(0, sfIdx-1).Draw(t, "index")
+		if !subFilters[index].AllowAllDomains {
+			otherFilterAllowed := subFilters[index].AllowedDomains
+			if target {
+				otherFilterAllowed = subFilters[index].AllowedTargets
+			}
+			return rapid.SampledFrom(otherFilterAllowed).Filter(filter).Draw(t, "overlappingName")
+		}
+	}
+
+	return GenLowerDomainName().Filter(filter).Draw(t, "allowedName")
+}
+
+func drawAllowedRRs(t *rapid.T) []string {
+	numAllowedRRs := rapid.IntRange(1, 3).Draw(t, "numAllowedRRs")
+	allowedRRTypes := make([]uint16, numAllowedRRs)
+	for i := range numAllowedRRs {
+		allowedRRTypes[i] = rapid.SampledFrom(possibleRRTypes).Filter(func(r uint16) bool {
+			return !slices.Contains(allowedRRTypes, r)
+		}).Draw(t, "rrType")
+	}
+
+	allowedRRs := make([]string, numAllowedRRs)
+	for i, rrType := range allowedRRTypes {
+		allowedRRs[i] = dns.TypeToString[rrType]
+	}
+
+	return allowedRRs
+}
+
+func drawResponse(t *rapid.T, req *dns.Msg, subFilters []SubFilterOptions) (*dns.Msg, []netip.Addr) {
+	resp := dnsutil.SetReply(new(dns.Msg), req)
+	var ips []netip.Addr
+
+	numAnswers := rapid.IntRange(0, 5).Draw(t, "numAnswers")
+	resp.Answer = make([]dns.RR, numAnswers)
+	for i := range numAnswers {
+		rrType := dns.RRToType(req.Question[0])
+		if rapid.IntRange(0, 2).Draw(t, "useCNAME") == 0 {
+			rrType = dns.TypeCNAME
+		}
+		rr := dns.TypeToRR[rrType]()
+		rr.Header().Name = drawAnswerName(t, subFilters, false)
+		rr.Header().TTL = rapid.Uint32Range(0, 100_000).Draw(t, "ttl")
+		rr.Header().Class = dns.ClassINET
+
+		switch ans := rr.(type) {
+		case *dns.A:
+			addr := GenIPv4Addr().Draw(t, "a")
+			ans.A.Addr = addr
+			ips = append(ips, addr)
+		case *dns.AAAA:
+			addr := GenIPv6Addr().Draw(t, "aaaa")
+			ans.AAAA.Addr = addr
+			ips = append(ips, addr)
+		case *dns.CNAME:
+			ans.CNAME.Target = drawAnswerName(t, subFilters, true)
+		case *dns.SRV:
+			ans.SRV.Target = drawAnswerName(t, subFilters, true)
+		case *dns.HTTPS:
+			ans.SVCB.SVCB = rdata.SVCB{Target: drawAnswerName(t, subFilters, true)}
+		case *dns.SVCB:
+			ans.SVCB.Target = drawAnswerName(t, subFilters, true)
+		case *dns.NS:
+		case *dns.SOA:
+			ans.SOA.Ns = drawAnswerName(t, subFilters, true)
+		case *dns.MX:
+			ans.MX.Mx = drawAnswerName(t, subFilters, true)
+		case *dns.TXT:
+		default:
+			t.Fatalf("unexpected RR type %T", ans)
+		}
+
+		resp.Answer[i] = rr
+	}
+
+	return resp, ips
+}
+
+func drawAnswerName(t *rapid.T, subFilters []SubFilterOptions, target bool) string {
+	t.Helper()
+
+	if rapid.Bool().Draw(t, "drawOverlappingName") {
+		sf := rapid.SampledFrom(subFilters).Draw(t, "subFilter")
+		if !sf.AllowAllDomains {
+			allowedNames := sf.AllowedDomains
+			if target && rapid.Bool().Draw(t, "allowedTarget") {
+				allowedNames = sf.AllowedTargets
+			}
+
+			name := rapid.SampledFrom(allowedNames).Draw(t, "answerName")
+			return dnsutil.Fqdn(name)
+		}
+	}
+
+	name := GenLowerDomainName().Draw(t, "answerName")
+	return dnsutil.Fqdn(name)
+}
+
+func TestSOA(t *testing.T) {
+	const (
+		upstream = "tcp"
+		qname    = "my.example.com."
+		minTTL   = 30
+		maxTTL   = 24 * 60 * 60
+	)
+
+	// upstreamSOA returns SOA RDATA with every field set, so stripping
+	// and passing through can be told apart
+	upstreamSOA := func(minttl uint32) rdata.SOA {
+		return rdata.SOA{
+			Ns:      "ns1.example.com.",
+			Mbox:    "hostmaster.example.com.",
+			Serial:  12345,
+			Refresh: 23456,
+			Retry:   34567,
+			Expire:  45678,
+			Minttl:  minttl,
+		}
+	}
+
+	strippedSOA := func(minttl uint32) rdata.SOA {
+		return rdata.SOA{
+			Ns:     ".",
+			Mbox:   ".",
+			Minttl: minttl,
+		}
+	}
+	newSOA := func(owner string, class uint16, ttl uint32, data rdata.SOA) *dns.SOA {
+		return &dns.SOA{
+			Hdr: dns.Header{Name: owner, Class: class, TTL: ttl},
+			SOA: data,
+		}
+	}
+
+	authorities := func() []dns.RR {
+		return []dns.RR{
+			newSOA(qname, dns.ClassINET, 0, upstreamSOA(56789)),
+			newSOA("example.com.", dns.ClassINET, 100000, upstreamSOA(5)),
+			newSOA("other.net.", dns.ClassINET, 300, upstreamSOA(300)),
+			newSOA("example.com.", dns.ClassCHAOS, 300, upstreamSOA(300)),
+			&dns.NS{
+				Hdr: dns.Header{Name: "example.com.", Class: dns.ClassINET, TTL: 300},
+				NS:  rdata.NS{Ns: "ns1.example.com."},
+			},
+		}
+	}
+	strippedAuthorities := func() []dns.RR {
+		return []dns.RR{
+			newSOA(qname, dns.ClassINET, minTTL, strippedSOA(56789)),
+			newSOA("example.com.", dns.ClassINET, maxTTL, strippedSOA(minTTL)),
+		}
+	}
+
+	newOpts := func(allowedRRs ...string) FilterOptions {
+		return FilterOptions{
+			Name:             "test",
+			ListenPort:       53,
+			MinTTL:           new(minTTL * time.Second),
+			MaxTTL:           new(maxTTL * time.Second),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{"*.example.com", "example.com"},
+			AllowedRRs:       allowedRRs,
+		}
+	}
+
+	logger := newTestLogger(t)
+
+	me := NewMockEnforcer(logger)
+	sender := &MockSender{}
+
+	tests := []struct {
+		name        string
+		opts        FilterOptions
+		qtype       uint16
+		rcode       uint16
+		answers     []dns.RR
+		authorities []dns.RR
+		wantAnswers []dns.RR
+		wantNs      []dns.RR
+	}{
+		{
+			name:        "NODATA keeps ancestor SOAs stripped",
+			opts:        newOpts("aaaa"),
+			qtype:       dns.TypeAAAA,
+			rcode:       dns.RcodeSuccess,
+			authorities: authorities(),
+			wantNs:      strippedAuthorities(),
+		},
+		{
+			name:        "NODATA for SOA query keeps ancestor SOAs stripped",
+			opts:        newOpts("soa"),
+			qtype:       dns.TypeSOA,
+			rcode:       dns.RcodeSuccess,
+			authorities: authorities(),
+			wantNs:      strippedAuthorities(),
+		},
+		{
+			name:        "NXDOMAIN keeps ancestor SOAs stripped",
+			opts:        newOpts("aaaa"),
+			qtype:       dns.TypeAAAA,
+			rcode:       dns.RcodeNameError,
+			authorities: authorities(),
+			wantNs:      strippedAuthorities(),
+		},
+		{
+			name:  "SOA answer kept and authorities removed",
+			opts:  newOpts("soa"),
+			qtype: dns.TypeSOA,
+			rcode: dns.RcodeSuccess,
+			answers: []dns.RR{
+				newSOA(qname, dns.ClassINET, 0, upstreamSOA(5)),
+			},
+			authorities: authorities(),
+			wantAnswers: []dns.RR{
+				// every field is passed through unchanged except
+				// the TTL and MINIMUM, which are clamped
+				newSOA(qname, dns.ClassINET, minTTL, upstreamSOA(minTTL)),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			is := is.New(t)
+
+			config := &Config{
+				TableName:       "egress-eddie",
+				Filters:         []FilterOptions{tt.opts},
+				sender:          sender,
+				enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
+			}
+			if err := checkConfig(config); err != nil {
+				t.Fatalf("checking config: %v", err)
+			}
+
+			filters, err := CreateFilters(logger, config, false, *testDebugLogging)
+			if err != nil {
+				t.Fatalf("creating servers: %v", err)
+			}
+			t.Cleanup(func() { CloseFilters(filters) })
+
+			filter := filters[0]
+			w := NewMockResponseWriter("mock")
+
+			req := dns.NewMsg(qname, tt.qtype)
+			upstreamResp := utils.DeepCloneMsg(req)
+			dnsutil.SetReply(upstreamResp, req)
+			upstreamResp.Rcode = tt.rcode
+			upstreamResp.Answer = tt.answers
+			upstreamResp.Ns = tt.authorities
+
+			w.Reset(upstream)
+			sender.Prepare(upstream, true, true, upstreamResp, nil)
+			me.Clear()
+
+			filter.handleRequest(t.Context(), logger, w, req)
+			t.Cleanup(func() {
+				for _, sf := range filter.subFilters {
+					sf.allowedTargets.Clear()
+				}
+			})
+
+			resp, err := w.Response()
+			if err != nil {
+				t.Fatalf("getting response: %v", err)
+			}
+
+			is.Equal(resp.Rcode, tt.rcode)
+			compareSOAs(is, resp.Answer, tt.wantAnswers)
+			compareSOAs(is, resp.Ns, tt.wantNs)
+		})
+	}
+}
+
+func compareSOAs(is *is.I, got, want []dns.RR) {
+	is.Helper()
+
+	is.Equal(len(got), len(want))
+	for i, rr := range got {
+		soa, ok := rr.(*dns.SOA)
+		is.True(ok)
+		wantSOA, ok := want[i].(*dns.SOA)
+		is.True(ok)
+
+		is.Equal(soa.Hdr.Name, wantSOA.Hdr.Name)
+		is.Equal(soa.Hdr.Class, wantSOA.Hdr.Class)
+		is.Equal(soa.Hdr.TTL, wantSOA.Hdr.TTL)
+		is.Equal(soa.SOA, wantSOA.SOA)
+	}
+}
+
+// exchangeWant is what one mode should make of an exchange: the response the
+// client ends up with, whether the request ever reached upstream, how many IPs
+// were programmed, and how the rejection was logged. An empty logMsg means the
+// exchange must not be logged as a rejection at all.
+type exchangeWant struct {
+	rcode      uint16
+	answers    int
+	forwarded  bool
+	allowedIPs int
+	logMsg     string
+	// reasons are substrings of the reasons that must be logged, one per
+	// reason and in the order they're logged (sorted and de-duplicated).
+	reasons []string
+}
+
+// TestPermissiveMode asserts both halves of what permissive mode does: a
+// rejected exchange is logged with every rule it broke rather than just the
+// first, and the client and the nftables sets are left as if it had been
+// allowed - while a malformed message is still stopped dead.
+func TestPermissiveMode(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		req        func() *dns.Msg
+		resp       func() *dns.Msg
+		enforcing  exchangeWant
+		permissive exchangeWant
+	}{
+		{
+			name: "disallowed domain",
+			req:  func() *dns.Msg { return dns.NewMsg(disallowedDomain, dns.TypeA) },
+			resp: func() *dns.Msg { return reply(disallowedDomain, dns.TypeA, answerRR(disallowedDomain)) },
+			enforcing: exchangeWant{
+				rcode:   dns.RcodeRefused,
+				logMsg:  "request rejected",
+				reasons: []string{`domain name "` + disallowedDomain},
+			},
+			// The request is forwarded and the upstream response is handed
+			// back untouched, so the answer's IP is allowed as well; the
+			// answer's owner name is rejected on the way through, giving a
+			// second reason the enforcing run never gets far enough to see.
+			permissive: exchangeWant{
+				rcode:      dns.RcodeSuccess,
+				answers:    1,
+				forwarded:  true,
+				allowedIPs: 1,
+				logMsg:     "response rejected",
+				reasons: []string{
+					`domain name "` + disallowedDomain,
+					`owner domain name "` + disallowedDomain,
+				},
+			},
+		},
+		{
+			// Permissive mode is not permission to parse a broken message:
+			// errorGate.stop returns true for errMalformed in either mode, so
+			// the request is dropped before it's forwarded and the client is
+			// told the message was malformed.
+			name: "malformed request",
+			req: func() *dns.Msg {
+				req := dns.NewMsg(allowedDomain, dns.TypeA)
+				req.Response = true
+				return req
+			},
+			resp: func() *dns.Msg { return reply(allowedDomain, dns.TypeA, answerRR(allowedDomain)) },
+			enforcing: exchangeWant{
+				rcode:   dns.RcodeFormatError,
+				logMsg:  "request rejected",
+				reasons: []string{"response sent as request"},
+			},
+			permissive: exchangeWant{
+				rcode:   dns.RcodeFormatError,
+				logMsg:  "request rejected",
+				reasons: []string{"response sent as request"},
+			},
+		},
+		{
+			// Three independent violations: an additional record, a question
+			// type that isn't allowed, and a disallowed domain.
+			name: "several violations",
+			req: func() *dns.Msg {
+				req := dns.NewMsg(disallowedDomain, dns.TypeTXT)
+				req.Extra = []dns.RR{&dns.TXT{
+					Hdr: dns.Header{Name: dnsutil.Fqdn(disallowedDomain), Class: dns.ClassINET, TTL: 300},
+					Txt: []string{"v=spf1"},
+				}}
+				return req
+			},
+			resp: func() *dns.Msg { return reply(disallowedDomain, dns.TypeTXT) },
+			enforcing: exchangeWant{
+				rcode:   dns.RcodeRefused,
+				logMsg:  "request rejected",
+				reasons: []string{"additional records present in request"},
+			},
+			permissive: exchangeWant{
+				rcode:     dns.RcodeSuccess,
+				forwarded: true,
+				logMsg:    "response rejected",
+				reasons: []string{
+					"additional records present in request",
+					"disallowed RR type txt for question",
+					`domain name "` + disallowedDomain,
+				},
+			},
+		},
+		{
+			// An exchange that breaks no rules must be handled identically in
+			// both modes.
+			name: "allowed domain",
+			req:  func() *dns.Msg { return dns.NewMsg(allowedDomain, dns.TypeA) },
+			resp: func() *dns.Msg { return reply(allowedDomain, dns.TypeA, answerRR(allowedDomain)) },
+			enforcing: exchangeWant{
+				rcode:      dns.RcodeSuccess,
+				answers:    1,
+				forwarded:  true,
+				allowedIPs: 1,
+			},
+			permissive: exchangeWant{
+				rcode:      dns.RcodeSuccess,
+				answers:    1,
+				forwarded:  true,
+				allowedIPs: 1,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, permissive := range []bool{false, true} {
+				mode, want := "enforcing", tt.enforcing
+				if permissive {
+					mode, want = "permissive", tt.permissive
+				}
+
+				t.Run(mode, func(t *testing.T) {
+					t.Parallel()
+
+					is := is.New(t)
+
+					f, me, sender, logs := newFilter(t, permissive)
+					// The upstream transport is neither UDP nor TCP so the
+					// question name is never 0x20 randomized, keeping the
+					// generated response comparable to the request.
+					sender.Prepare("mock", true, true, tt.resp(), nil)
+
+					w := NewMockResponseWriter("tcp")
+					f.handleRequest(t.Context(), f.logger, w, tt.req())
+
+					resp, err := w.Response()
+					is.NoErr(err)
+					is.Equal(want.rcode, resp.Rcode)         // response rcode
+					is.Equal(want.answers, len(resp.Answer)) // answers returned to the client
+					is.Equal(want.forwarded, sender.called)  // request forwarded upstream
+					is.Equal(want.allowedIPs, me.Len())      // IPs programmed by the enforcer
+
+					entries := logs.FilterMessage("request rejected").All()
+					entries = append(entries, logs.FilterMessage("response rejected").All()...)
+					if want.logMsg == "" {
+						is.Equal(0, len(entries)) // rejections logged
+						return
+					}
+
+					is.Equal(1, len(entries)) // rejections logged
+					entry := entries[0]
+					is.Equal(want.logMsg, entry.Message)                      // rejection message
+					is.Equal("permissive", entry.ContextMap()["filter.name"]) // filter the rejection is attributed to
+
+					reasons := rejectionReasons(t, entry)
+					is.Equal(len(want.reasons), len(reasons)) // reasons logged
+					for i, wantReason := range want.reasons {
+						is.True(strings.Contains(reasons[i], wantReason)) // reason text
+					}
+				})
+			}
+		})
+	}
+}
+
+// newFilter builds a filter in permissive or enforcing mode that rejects with
+// REFUSED, along with the enforcer and upstream sender it was wired to and an
+// observer holding everything it logs.
+func newFilter(t *testing.T, permissive bool) (*Filter, *MockEnforcer, *MockSender, *observer.ObservedLogs) {
+	t.Helper()
+
+	is := is.New(t)
+
+	me := NewMockEnforcer(zap.NewNop())
+	sender := &MockSender{}
+	config := &Config{
+		TableName: "egress-eddie",
+		Filters: []FilterOptions{{
+			Name:             "permissive",
+			ListenPort:       53, // unused but set to satisfy checkConfig
+			MinTTL:           new(30 * time.Second),
+			MaxTTL:           new(24 * time.Hour),
+			DisallowedAction: "refusedRcode",
+			AllowedDomains:   []string{allowedDomain},
+			AllowedTargets:   []string{allowedTarget},
+		}},
+		sender:          sender,
+		enforcerCreator: func(name string, logger *zap.Logger) Enforcer { return me },
+	}
+	is.NoErr(checkConfig(config))
+
+	core, logs := observer.New(zap.InfoLevel)
+	filters, err := CreateFilters(zap.New(core), config, permissive, false)
+	is.NoErr(err)
+	t.Cleanup(func() { CloseFilters(filters) })
+
+	return filters[0], me, sender, logs
+}
+
+// rejectionReasons pulls the reasons off a rejection log entry. Egress Eddie
+// logs a lone reason as a string and several as an array, which is exactly
+// what ee-configgen reads back out of the JSON logs.
+func rejectionReasons(t *testing.T, entry observer.LoggedEntry) []string {
+	t.Helper()
+
+	fields := entry.ContextMap()
+	if reason, ok := fields["reason"].(string); ok {
+		return []string{reason}
+	}
+
+	switch reasons := fields["reasons"].(type) {
+	case []string:
+		return reasons
+	case []any:
+		out := make([]string, len(reasons))
+		for i, reason := range reasons {
+			s, ok := reason.(string)
+			if !ok {
+				t.Fatalf("reason %d is a %T, not a string", i, reason)
+			}
+			out[i] = s
+		}
+		return out
+	default:
+		t.Fatalf("log entry %q has no reasons: %v", entry.Message, fields)
+		return nil
+	}
+}
+
+func reply(name string, qtype uint16, answers ...dns.RR) *dns.Msg {
+	resp := dns.NewMsg(name, qtype)
+	resp.Response = true
+	resp.Answer = answers
+
+	return resp
+}
+
+func answerRR(name string) dns.RR {
+	return &dns.A{
+		Hdr:  dns.Header{Name: dnsutil.Fqdn(name), Class: dns.ClassINET, TTL: 300},
+		Addr: answerIP,
+	}
 }
